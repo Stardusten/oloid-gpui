@@ -9,8 +9,9 @@ use crate::{
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
-    Styled, TooltipId, Visibility, Window, WindowControlArea, geometry::PrecisePixels, point, size,
+    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
+    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
+    geometry::PrecisePixels, point, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -30,14 +31,16 @@ pub(super) mod tooltip;
 
 const DRAG_THRESHOLD: f64 = 2.;
 
-/// The styling information for a given group.
-pub struct GroupStyle {
-    /// The identifier for this group.
-    pub group: SharedString,
+pub(crate) struct GroupStyle {
+    group: SharedString,
+    style: ConditionalStyle,
+}
 
-    /// The specific style refinement that this group would apply
-    /// to its children.
-    pub style: Box<StyleRefinement>,
+type ConditionalStyle = ElementBox<StyleRefinement>;
+
+fn conditional_style(f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> ConditionalStyle {
+    let style = f(StyleRefinement::default());
+    ElementBox::new_with(|| style)
 }
 
 /// An event for when a drag is moving over this element, with the given state type.
@@ -66,6 +69,17 @@ impl<T: 'static> DragMoveEvent<T> {
 }
 
 impl Interactivity {
+    #[track_caller]
+    pub(crate) fn boxed() -> ElementBox<Self> {
+        #[allow(unused_mut)]
+        let mut interactivity = ElementBox::new_with(Self::default);
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        {
+            interactivity.source_location = Some(core::panic::Location::caller());
+        }
+        interactivity
+    }
+
     /// Create an `Interactivity`, capturing the caller location in debug mode.
     #[cfg(any(feature = "inspector", debug_assertions))]
     #[track_caller]
@@ -104,15 +118,17 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == button
-                    && hitbox.is_hovered(window)
-                {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseDownEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == button
+                        && hitbox.is_hovered(window)
+                    {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse down event for any button, during the capture phase.
@@ -123,12 +139,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseDownEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse down event for any button, during the bubble phase.
@@ -139,12 +157,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseDownEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse pressure event, during the bubble phase
@@ -155,12 +175,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MousePressureEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_pressure_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MousePressureEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse pressure event, during the capture phase
@@ -171,12 +193,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MousePressureEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_pressure_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MousePressureEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse up event for the given button, during the bubble phase.
@@ -188,15 +212,17 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == button
-                    && hitbox.is_hovered(window)
-                {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseUpEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == button
+                        && hitbox.is_hovered(window)
+                    {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse up event for any button, during the capture phase.
@@ -207,12 +233,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseUpEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse up event for any button, during the bubble phase.
@@ -223,12 +251,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseUpEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse down event, on any button, during the capture phase,
@@ -240,15 +270,17 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && !window.has_active_prompt()
-                    && !hitbox.contains(&window.mouse_position())
-                {
-                    (listener)(event, window, cx)
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseDownEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && !window.has_active_prompt()
+                        && !hitbox.contains(&window.mouse_position())
+                    {
+                        (listener)(event, window, cx)
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse up event, for the given button, during the capture phase,
@@ -261,15 +293,17 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && event.button == button
-                    && !hitbox.is_hovered(window)
-                {
-                    (listener)(event, window, cx);
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseUpEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == button
+                        && !hitbox.is_hovered(window)
+                    {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse move event, during the bubble phase.
@@ -280,12 +314,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_move_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx);
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseMoveEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse exit event, during the bubble phase.
@@ -296,12 +332,14 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseExitEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_exit_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx);
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseExitEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to [`FileDropEvent::Exited`] when a platform file drag
@@ -315,15 +353,17 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&FileDropEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.file_drop_exit_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && matches!(event, FileDropEvent::Exited)
-                    && hitbox.id.is_hovered_ignoring_last_input(window)
-                {
-                    (listener)(event, window, cx);
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<FileDropEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && matches!(event, FileDropEvent::Exited)
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to the mouse drag event of the given type. Note that this
@@ -339,24 +379,26 @@ impl Interactivity {
     ) where
         T: 'static,
     {
-        self.mouse_move_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && let Some(value) = cx.active_drag_value()
-                    && value.is::<T>()
-                {
-                    (listener)(
-                        &DragMoveEvent {
-                            event: event.clone(),
-                            bounds: hitbox.bounds,
-                            drag: PhantomData,
-                            dragged_item: Arc::clone(value),
-                        },
-                        window,
-                        cx,
-                    );
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<MouseMoveEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && let Some(value) = cx.active_drag_value()
+                        && value.is::<T>()
+                    {
+                        (listener)(
+                            &DragMoveEvent {
+                                event: event.clone(),
+                                bounds: hitbox.bounds,
+                                drag: PhantomData,
+                                dragged_item: Arc::clone(value),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to scroll events during the bubble phase.
@@ -364,12 +406,14 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_scroll(&mut self, listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static) {
-        self.scroll_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    (listener)(event, window, cx);
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<ScrollEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
     }
 
     /// The former name of [`Interactivity::on_scroll`].
@@ -385,12 +429,14 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
-        self.pinch_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx);
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<PinchEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to back-navigation gestures that start over this element.
@@ -401,14 +447,16 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&BackGestureEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.back_gesture_listeners
-            .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                    (listener)(event, window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<BackGestureEvent>(
+                move |event, phase, hitbox, window, cx| {
+                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                        (listener)(event, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to pinch gesture events during the capture phase.
@@ -418,14 +466,16 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.pinch_listeners
-            .push(Box::new(move |event, phase, _hitbox, window, cx| {
-                if phase == DispatchPhase::Capture {
-                    (listener)(event, window, cx);
-                } else {
-                    cx.propagate();
-                }
-            }));
+        self.mouse_listeners
+            .push(ElementMouseListener::new::<PinchEvent>(
+                move |event, phase, _hitbox, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        (listener)(event, window, cx);
+                    } else {
+                        cx.propagate();
+                    }
+                },
+            ));
     }
 
     /// Bind the given callback to an action dispatch during the capture phase.
@@ -436,7 +486,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&A, &mut Window, &mut App) + 'static,
     ) {
-        self.action_listeners.push((
+        self.keyboard_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
                 let action = action.downcast_ref().unwrap();
@@ -456,7 +506,7 @@ impl Interactivity {
     #[track_caller]
     #[inline(always)]
     pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) {
-        self.action_listeners.push((
+        self.keyboard_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
                 let action = action.downcast_ref().unwrap();
@@ -479,7 +529,7 @@ impl Interactivity {
         listener: impl Fn(&dyn Action, &mut Window, &mut App) + 'static,
     ) {
         let action = action.boxed_clone();
-        self.action_listeners.push((
+        self.keyboard_mut().action_listeners.push((
             (*action).type_id(),
             Box::new(move |_, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
@@ -497,7 +547,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
+        self.keyboard_mut()
+            .key_down_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     (listener)(event, window, cx)
@@ -513,7 +564,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
+        self.keyboard_mut()
+            .key_down_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     listener(event, window, cx)
@@ -526,7 +578,8 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_key_up(&mut self, listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static) {
-        self.key_up_listeners
+        self.keyboard_mut()
+            .key_up_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     listener(event, window, cx)
@@ -542,7 +595,8 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_up_listeners
+        self.keyboard_mut()
+            .key_up_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     listener(event, window, cx)
@@ -558,7 +612,9 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.modifiers_changed_listeners.push(Box::new(listener));
+        self.keyboard_mut()
+            .modifiers_changed_listeners
+            .push(Box::new(listener));
     }
 
     /// Bind the given callback to drop events of the given type, whether or not the drag started on this element.
@@ -566,7 +622,7 @@ impl Interactivity {
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_drop<T: 'static>(&mut self, listener: impl Fn(&T, &mut Window, &mut App) + 'static) {
-        self.drop_listeners.push((
+        self.drag_drop_mut().drop_listeners.push((
             TypeId::of::<T>(),
             Box::new(move |dragged_value, window, cx| {
                 listener(dragged_value.downcast_ref().unwrap(), window, cx);
@@ -580,7 +636,7 @@ impl Interactivity {
         &mut self,
         predicate: impl Fn(&dyn Any, &mut Window, &mut App) -> bool + 'static,
     ) {
-        self.can_drop_predicate = Some(Box::new(predicate));
+        self.drag_drop_mut().can_drop_predicate = Some(Box::new(predicate));
     }
 
     /// Bind the given callback to click events of this element.
@@ -621,11 +677,12 @@ impl Interactivity {
         T: 'static,
         W: 'static + Render,
     {
+        let drag_drop = self.drag_drop_mut();
         debug_assert!(
-            self.drag_listener.is_none(),
+            drag_drop.drag_listener.is_none(),
             "calling on_drag more than once on the same element is not supported"
         );
-        self.drag_listener = Some(DragListener {
+        drag_drop.drag_listener = Some(DragListener {
             value: Arc::new(value),
             render: Box::new(move |value, offset, window, cx| {
                 constructor(value.downcast_ref().unwrap(), offset, window, cx).into()
@@ -645,7 +702,11 @@ impl Interactivity {
         Self: Sized,
         T: 'static,
     {
-        let Some(drag_listener) = self.drag_listener.as_mut() else {
+        let Some(drag_listener) = self
+            .drag_drop
+            .as_mut()
+            .and_then(|drag| drag.drag_listener.as_mut())
+        else {
             debug_assert!(false, "external_drag_payload must be called after on_drag");
             return;
         };
@@ -757,10 +818,6 @@ impl Interactivity {
     pub fn block_mouse_except_scroll(&mut self) {
         self.hitbox_behavior = HitboxBehavior::BlockMouseExceptScroll;
     }
-
-    fn has_pinch_listeners(&self) -> bool {
-        !self.pinch_listeners.is_empty()
-    }
 }
 
 /// A trait for elements that want to use the standard GPUI event handlers that don't
@@ -868,7 +925,7 @@ pub trait InteractiveElement: Sized {
         E: std::fmt::Display,
     {
         if let Some(key_context) = key_context.try_into().log_err() {
-            self.interactivity().key_context = Some(key_context);
+            self.interactivity().keyboard_mut().key_context = Some(key_context);
         }
         self
     }
@@ -879,7 +936,7 @@ pub trait InteractiveElement: Sized {
             self.interactivity().hover_style.is_none(),
             "hover style already set"
         );
-        self.interactivity().hover_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().hover_style = Some(conditional_style(f));
         self
     }
 
@@ -891,7 +948,7 @@ pub trait InteractiveElement: Sized {
     ) -> Self {
         self.interactivity().group_hover_style = Some(GroupStyle {
             group: group_name.into(),
-            style: Box::new(f(StyleRefinement::default())),
+            style: conditional_style(f),
         });
         self
     }
@@ -1250,7 +1307,7 @@ pub trait InteractiveElement: Sized {
         mut self,
         f: impl 'static + Fn(StyleRefinement, &S, &mut Window, &mut App) -> StyleRefinement,
     ) -> Self {
-        self.interactivity().drag_over_styles.push((
+        self.interactivity().drag_drop_mut().drag_over_styles.push((
             TypeId::of::<S>(),
             Box::new(move |currently_dragged: &dyn Any, window, cx| {
                 f(
@@ -1270,13 +1327,16 @@ pub trait InteractiveElement: Sized {
         group_name: impl Into<SharedString>,
         f: impl FnOnce(StyleRefinement) -> StyleRefinement,
     ) -> Self {
-        self.interactivity().group_drag_over_styles.push((
-            TypeId::of::<S>(),
-            GroupStyle {
-                group: group_name.into(),
-                style: Box::new(f(StyleRefinement::default())),
-            },
-        ));
+        self.interactivity()
+            .drag_drop_mut()
+            .group_drag_over_styles
+            .push((
+                TypeId::of::<S>(),
+                GroupStyle {
+                    group: group_name.into(),
+                    style: conditional_style(f),
+                },
+            ));
         self
     }
 
@@ -1332,7 +1392,7 @@ pub trait InteractiveElement: Sized {
     where
         Self: Sized,
     {
-        self.interactivity().focus_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().focus_style = Some(conditional_style(f));
         self
     }
 
@@ -1342,7 +1402,7 @@ pub trait InteractiveElement: Sized {
     where
         Self: Sized,
     {
-        self.interactivity().in_focus_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().in_focus_style = Some(conditional_style(f));
         self
     }
 
@@ -1354,7 +1414,7 @@ pub trait InteractiveElement: Sized {
     where
         Self: Sized,
     {
-        self.interactivity().focus_visible_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().focus_visible_style = Some(conditional_style(f));
         self
     }
 }
@@ -1382,13 +1442,13 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// UIA `AutomationId` on Windows, `AXIdentifier` on macOS, and AT-SPI
     /// `AccessibleId` on Linux stacks whose deployed adapter exposes it.
     fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.author_id = Some(id.into());
+        self.interactivity().aria_mut().author_id = Some(id.into());
         self
     }
 
     /// Set the accessible label for this element.
     fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.label = Some(label.into());
+        self.interactivity().aria_mut().label = Some(label.into());
         self
     }
 
@@ -1397,7 +1457,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// that assistive technology announces after the name, role, and value -
     /// for example a settings subtitle or a hint.
     fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.description = Some(description.into());
+        self.interactivity().aria_mut().description = Some(description.into());
         self
     }
 
@@ -1407,7 +1467,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Note that this does not create a keymap. It simply instructs assistive
     /// technology what the keymap is.
     fn aria_keyshortcuts(mut self, keyshortcuts: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.keyshortcuts = Some(keyshortcuts.into());
+        self.interactivity().aria_mut().keyshortcuts = Some(keyshortcuts.into());
         self
     }
 
@@ -1450,7 +1510,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
 
     /// Set the selected state for this element.
     fn aria_selected(mut self, selected: bool) -> Self {
-        self.interactivity().aria.selected = Some(selected);
+        self.interactivity().aria_mut().selected = Some(selected);
         self
     }
 
@@ -1459,70 +1519,70 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Note that this does not block input events or focus on its own; it only
     /// reports the disabled state in the accessibility tree.
     fn aria_disabled(mut self, disabled: bool) -> Self {
-        self.interactivity().aria.disabled = disabled;
+        self.interactivity().aria_mut().disabled = disabled;
         self
     }
 
     /// Set the expanded state for this element.
     fn aria_expanded(mut self, expanded: bool) -> Self {
-        self.interactivity().aria.expanded = Some(expanded);
+        self.interactivity().aria_mut().expanded = Some(expanded);
         self
     }
 
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
-        self.interactivity().aria.toggled = Some(toggled);
+        self.interactivity().aria_mut().toggled = Some(toggled);
         self
     }
 
     /// Set the numeric value for this element.
     fn aria_numeric_value(mut self, value: f64) -> Self {
-        self.interactivity().aria.numeric_value = Some(value);
+        self.interactivity().aria_mut().numeric_value = Some(value);
         self
     }
 
     /// Set the step by which assistive technology should expect the numeric
     /// value of this element to change (e.g. when incrementing a spin button).
     fn aria_numeric_value_step(mut self, step: f64) -> Self {
-        self.interactivity().aria.numeric_value_step = Some(step);
+        self.interactivity().aria_mut().numeric_value_step = Some(step);
         self
     }
 
     /// Set the string value of this element, e.g. the text content of a simple
     /// text input.
     fn aria_value(mut self, value: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.value = Some(value.into());
+        self.interactivity().aria_mut().value = Some(value.into());
         self
     }
 
     /// Set the placeholder text reported to assistive technology for this
     /// element, shown when a text input is empty.
     fn aria_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
-        self.interactivity().aria.placeholder = Some(placeholder.into());
+        self.interactivity().aria_mut().placeholder = Some(placeholder.into());
         self
     }
 
     /// Set the minimum numeric value for this element.
     fn aria_min_numeric_value(mut self, value: f64) -> Self {
-        self.interactivity().aria.min_numeric_value = Some(value);
+        self.interactivity().aria_mut().min_numeric_value = Some(value);
         self
     }
 
     /// Set the maximum numeric value for this element.
     fn aria_max_numeric_value(mut self, value: f64) -> Self {
-        self.interactivity().aria.max_numeric_value = Some(value);
+        self.interactivity().aria_mut().max_numeric_value = Some(value);
         self
     }
 
     /// Set the orientation of this element.
     fn aria_orientation(mut self, orientation: accesskit::Orientation) -> Self {
-        self.interactivity().aria.orientation = Some(orientation);
+        self.interactivity().aria_mut().orientation = Some(orientation);
         self
     }
 
     /// Set the heading level of this element.
     fn aria_level(mut self, level: usize) -> Self {
-        self.interactivity().aria.level = Some(level);
+        self.interactivity().aria_mut().level = Some(level);
         self
     }
 
@@ -1530,38 +1590,38 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// `1` is the first item; `0` is ignored), converted to AccessKit's 0-based
     /// `position_in_set`.
     fn aria_position_in_set(mut self, position: usize) -> Self {
-        self.interactivity().aria.position_in_set = Some(position);
+        self.interactivity().aria_mut().position_in_set = Some(position);
         self
     }
 
     /// Set the total number of items in the set held by this container element
     /// (maps to AccessKit's container-scoped `size_of_set`).
     fn aria_size_of_set(mut self, size: usize) -> Self {
-        self.interactivity().aria.size_of_set = Some(size);
+        self.interactivity().aria_mut().size_of_set = Some(size);
         self
     }
 
     /// Set the row index for this element.
     fn aria_row_index(mut self, index: usize) -> Self {
-        self.interactivity().aria.row_index = Some(index);
+        self.interactivity().aria_mut().row_index = Some(index);
         self
     }
 
     /// Set the column index for this element.
     fn aria_column_index(mut self, index: usize) -> Self {
-        self.interactivity().aria.column_index = Some(index);
+        self.interactivity().aria_mut().column_index = Some(index);
         self
     }
 
     /// Set the row count for this element.
     fn aria_row_count(mut self, count: usize) -> Self {
-        self.interactivity().aria.row_count = Some(count);
+        self.interactivity().aria_mut().row_count = Some(count);
         self
     }
 
     /// Set the column count for this element.
     fn aria_column_count(mut self, count: usize) -> Self {
-        self.interactivity().aria.column_count = Some(count);
+        self.interactivity().aria_mut().column_count = Some(count);
         self
     }
 
@@ -1632,7 +1692,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     where
         Self: Sized,
     {
-        self.interactivity().active_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().active_style = Some(conditional_style(f));
         self
     }
 
@@ -1647,7 +1707,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     {
         self.interactivity().group_active_style = Some(GroupStyle {
             group: group_name.into(),
-            style: Box::new(f(StyleRefinement::default())),
+            style: conditional_style(f),
         });
         self
     }
@@ -1784,29 +1844,6 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     }
 }
 
-pub(crate) type MouseDownListener =
-    Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-pub(crate) type MouseUpListener =
-    Box<dyn Fn(&MouseUpEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-pub(crate) type MousePressureListener =
-    Box<dyn Fn(&MousePressureEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-pub(crate) type MouseMoveListener =
-    Box<dyn Fn(&MouseMoveEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-pub(crate) type MouseExitListener =
-    Box<dyn Fn(&MouseExitEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-
-pub(crate) type FileDropExitListener =
-    Box<dyn Fn(&FileDropEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-
-pub(crate) type ScrollListener =
-    Box<dyn Fn(&ScrollEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-
-pub(crate) type PinchListener =
-    Box<dyn Fn(&PinchEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-
-pub(crate) type BackGestureListener =
-    Box<dyn Fn(&BackGestureEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
-
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// Controls how [`StatefulInteractiveElement::on_hover`] responds to key presses while the mouse
@@ -1902,6 +1939,27 @@ pub(crate) struct AriaProperties {
     pub(crate) column_count: Option<usize>,
 }
 
+#[derive(Default)]
+struct KeyboardInteractivity {
+    key_context: Option<KeyContext>,
+    key_down_listeners: Vec<KeyDownListener>,
+    key_up_listeners: Vec<KeyUpListener>,
+    modifiers_changed_listeners: Vec<ModifiersChangedListener>,
+    action_listeners: Vec<(TypeId, ActionListener)>,
+}
+
+#[derive(Default)]
+struct DragDropInteractivity {
+    drag_over_styles: Vec<(
+        TypeId,
+        Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
+    )>,
+    group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
+    drop_listeners: Vec<(TypeId, DropListener)>,
+    can_drop_predicate: Option<CanDropPredicate>,
+    drag_listener: Option<DragListener>,
+}
+
 /// General-purpose interaction and styling shared by elements.
 #[derive(Default)]
 pub struct Interactivity {
@@ -1914,7 +1972,8 @@ pub struct Interactivity {
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
     pub(super) uniform_scroll_max_y: Option<PrecisePixels>,
-    pub(crate) key_context: Option<KeyContext>,
+    keyboard: Option<ElementBox<KeyboardInteractivity>>,
+    drag_drop: Option<ElementBox<DragDropInteractivity>>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
@@ -1926,37 +1985,17 @@ pub struct Interactivity {
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
-    pub base_style: Box<StyleRefinement>,
-    pub(crate) focus_style: Option<Box<StyleRefinement>>,
-    pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
-    pub(crate) focus_visible_style: Option<Box<StyleRefinement>>,
-    pub(crate) hover_style: Option<Box<StyleRefinement>>,
+    pub base_style: StyleRefinement,
+    pub(crate) focus_style: Option<ConditionalStyle>,
+    pub(crate) in_focus_style: Option<ConditionalStyle>,
+    pub(crate) focus_visible_style: Option<ConditionalStyle>,
+    pub(crate) hover_style: Option<ConditionalStyle>,
     pub(crate) group_hover_style: Option<GroupStyle>,
-    pub(crate) active_style: Option<Box<StyleRefinement>>,
+    pub(crate) active_style: Option<ConditionalStyle>,
     pub(crate) group_active_style: Option<GroupStyle>,
-    pub(crate) drag_over_styles: Vec<(
-        TypeId,
-        Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
-    )>,
-    pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
-    pub(crate) mouse_down_listeners: Vec<MouseDownListener>,
-    pub(crate) mouse_up_listeners: Vec<MouseUpListener>,
-    pub(crate) mouse_pressure_listeners: Vec<MousePressureListener>,
-    pub(crate) mouse_move_listeners: Vec<MouseMoveListener>,
-    pub(crate) mouse_exit_listeners: Vec<MouseExitListener>,
-    pub(crate) file_drop_exit_listeners: Vec<FileDropExitListener>,
-    pub(crate) scroll_listeners: Vec<ScrollListener>,
-    pub(crate) pinch_listeners: Vec<PinchListener>,
-    pub(crate) back_gesture_listeners: Vec<BackGestureListener>,
-    pub(crate) key_down_listeners: Vec<KeyDownListener>,
-    pub(crate) key_up_listeners: Vec<KeyUpListener>,
-    pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
-    pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
-    pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
-    pub(crate) can_drop_predicate: Option<CanDropPredicate>,
+    pub(crate) mouse_listeners: SmallVec<[Box<ElementMouseListener>; 1]>,
     pub(crate) click_listeners: Vec<ClickListener>,
     pub(crate) aux_click_listeners: Vec<ClickListener>,
-    pub(crate) drag_listener: Option<DragListener>,
     pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) hover_listener_mode: HoverListenerMode,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
@@ -1974,7 +2013,7 @@ pub struct Interactivity {
     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
     pub(crate) report_active_descendant_focus: bool,
     pub(crate) override_role: Option<accesskit::Role>,
-    pub(crate) aria: AriaProperties,
+    aria: Option<ElementBox<AriaProperties>>,
 
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
@@ -1984,6 +2023,21 @@ pub struct Interactivity {
 }
 
 impl Interactivity {
+    fn aria_mut(&mut self) -> &mut AriaProperties {
+        self.aria
+            .get_or_insert_with(|| ElementBox::new_with(AriaProperties::default))
+    }
+
+    fn keyboard_mut(&mut self) -> &mut KeyboardInteractivity {
+        self.keyboard
+            .get_or_insert_with(|| ElementBox::new_with(KeyboardInteractivity::default))
+    }
+
+    fn drag_drop_mut(&mut self) -> &mut DragDropInteractivity {
+        self.drag_drop
+            .get_or_insert_with(|| ElementBox::new_with(DragDropInteractivity::default))
+    }
+
     /// Layout this element according to this interactivity state's configured styles
     pub fn request_layout(
         &mut self,
@@ -1999,10 +2053,10 @@ impl Interactivity {
             cx,
             |inspector_state: &mut Option<DivInspectorState>, _window| {
                 if let Some(inspector_state) = inspector_state {
-                    self.base_style = inspector_state.base_style.clone();
+                    self.base_style.clone_from(&inspector_state.base_style);
                 } else {
                     *inspector_state = Some(DivInspectorState {
-                        base_style: self.base_style.clone(),
+                        base_style: Box::new(self.base_style.clone()),
                         bounds: Default::default(),
                         content_size: Default::default(),
                     })
@@ -2010,12 +2064,9 @@ impl Interactivity {
             },
         );
 
-        window.with_optional_element_state::<InteractiveElementState, _>(
+        window.with_optional_state_mut::<InteractiveElementState, _>(
             global_id,
-            |element_state, window| {
-                let mut element_state =
-                    element_state.map(|element_state| element_state.unwrap_or_default());
-
+            |mut element_state, window| {
                 if let Some(element_state) = element_state.as_ref()
                     && cx.has_active_drag()
                 {
@@ -2070,9 +2121,8 @@ impl Interactivity {
                     );
                 }
 
-                let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
-                let layout_id = f(style, window, cx);
-                (layout_id, element_state)
+                let style = self.compute_style_internal(None, element_state.as_deref(), window, cx);
+                f(style, window, cx)
             },
         )
     }
@@ -2128,18 +2178,20 @@ impl Interactivity {
                     .set_active_descendant(global_id.accesskit_node_id());
             }
         }
-        window.with_optional_element_state::<InteractiveElementState, _>(
+        window.with_optional_state_mut::<InteractiveElementState, _>(
             global_id,
-            |element_state, window| {
-                let mut element_state =
-                    element_state.map(|element_state| element_state.unwrap_or_default());
-                let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
+            |mut element_state, window| {
+                let style = self.compute_style_internal(None, element_state.as_deref(), window, cx);
 
                 if let Some(element_state) = element_state.as_mut() {
-                    if let Some(clicked_state) = element_state.clicked_state.as_ref() {
-                        let clicked_state = clicked_state.borrow();
-                        self.active = Some(clicked_state.element);
-                    }
+                    // Identified elements are inactive until a press, even before
+                    // paint installs the handlers that allocate clicked_state.
+                    self.active = Some(
+                        element_state
+                            .clicked_state
+                            .as_ref()
+                            .is_some_and(|state| state.borrow().element),
+                    );
                     if self.hover_style.is_some() || self.group_hover_style.is_some() {
                         element_state
                             .hover_state
@@ -2185,10 +2237,29 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, content_size, &style, window);
+                            let pushed_group =
+                                if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
+                                    let contains_mouse = hitbox
+                                        .bounds
+                                        .intersect(&hitbox.content_mask.bounds)
+                                        .contains(&window.mouse_position());
+                                    let depth = window.rendered_frame.records.depth() as u32;
+                                    window.prepaint_group_hover.push((
+                                        group.clone(),
+                                        depth,
+                                        contains_mouse,
+                                    ));
+                                    true
+                                } else {
+                                    false
+                                };
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
-                            (result, element_state)
+                            if pushed_group {
+                                window.prepaint_group_hover.pop();
+                            }
+                            result
                         },
                     )
                 })
@@ -2208,20 +2279,15 @@ impl Interactivity {
             || self.active_style.is_some()
             || self.group_active_style.is_some()
             || self.hover_listener.is_some()
-            || !self.mouse_up_listeners.is_empty()
-            || !self.mouse_pressure_listeners.is_empty()
-            || !self.mouse_down_listeners.is_empty()
-            || !self.mouse_move_listeners.is_empty()
-            || !self.mouse_exit_listeners.is_empty()
-            || !self.file_drop_exit_listeners.is_empty()
+            || !self.mouse_listeners.is_empty()
             || !self.click_listeners.is_empty()
             || !self.aux_click_listeners.is_empty()
-            || !self.scroll_listeners.is_empty()
-            || self.has_pinch_listeners()
-            || !self.back_gesture_listeners.is_empty()
-            || self.drag_listener.is_some()
-            || !self.drop_listeners.is_empty()
-            || !self.drag_over_styles.is_empty()
+            || self.drag_drop.as_ref().is_some_and(|drag| {
+                drag.drag_listener.is_some()
+                    || !drag.drop_listeners.is_empty()
+                    || !drag.drag_over_styles.is_empty()
+                    || !drag.group_drag_over_styles.is_empty()
+            })
             || self.tooltip_builder.is_some()
             || self.capture_pointer
             || window.is_inspector_picking(cx)
@@ -2269,15 +2335,7 @@ impl Interactivity {
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
 
-            let rem_size = window.rem_size();
-            // Taffy lays the box out with the padding snapped to the device pixel
-            // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
-            // rem size, it exceeds `bounds` and leaves the box scrollable by the
-            // sub-pixel difference.
-            let padding = style
-                .padding
-                .to_pixels(bounds.size.into(), rem_size)
-                .map(|edge| window.pixel_snap(*edge));
+            let padding = window.element_padding();
             let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
@@ -2333,25 +2391,23 @@ impl Interactivity {
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
         self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
-        window.with_optional_element_state::<InteractiveElementState, _>(
+        window.with_optional_state_mut::<InteractiveElementState, _>(
             global_id,
             |element_state, window| {
-                let mut element_state =
-                    element_state.map(|element_state| element_state.unwrap_or_default());
-
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let style =
+                    self.compute_style_internal(hitbox, element_state.as_deref(), window, cx);
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
                     window
-                        .next_frame
+                        .rendered_frame
                         .record_debug_bounds(debug_selector.clone(), window.scale_bounds(bounds));
                 }
 
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
-                    return ((), element_state);
+                    return;
                 }
 
                 if let Some(listener) = self.paint_bounds_listener.take() {
@@ -2390,7 +2446,7 @@ impl Interactivity {
                                             }
 
                                             if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox.id, cx);
+                                                GroupHitboxes::push(group, hitbox, window, cx);
                                             }
 
                                             if let Some(area) = self.window_control {
@@ -2405,7 +2461,7 @@ impl Interactivity {
                                             self.paint_scroll_listener(hitbox, &style, window, cx);
                                             self.paint_mouse_listeners(
                                                 hitbox,
-                                                element_state.as_mut(),
+                                                element_state,
                                                 window,
                                                 cx,
                                             );
@@ -2449,8 +2505,6 @@ impl Interactivity {
                         });
                     });
                 });
-
-                ((), element_state)
             },
         );
     }
@@ -2603,11 +2657,8 @@ impl Interactivity {
             });
         }
 
-        for listener in self.mouse_down_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
+        for listener in self.mouse_listeners.drain(..) {
+            window.on_element_mouse_event(hitbox, listener);
         }
 
         if self.capture_pointer {
@@ -2622,91 +2673,28 @@ impl Interactivity {
             });
         }
 
-        for listener in self.mouse_up_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
-        for listener in self.mouse_pressure_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MousePressureEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
-        for listener in self.mouse_move_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
-        for listener in self.mouse_exit_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
-        for listener in self.file_drop_exit_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &FileDropEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
-        for listener in self.scroll_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
-        for listener in self.pinch_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
-        for listener in self.back_gesture_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &BackGestureEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            })
-        }
-
         if self.hover_style.is_some()
-            || self.base_style.mouse_cursor.is_some()
-            || cx.has_active_drag() && !self.drag_over_styles.is_empty()
+            && let Some(hover_state) = element_state
+                .as_ref()
+                .and_then(|state| state.hover_state.clone())
         {
-            let hitbox = hitbox.clone();
-            let hover_state = self.hover_style.as_ref().and_then(|_| {
-                element_state
-                    .as_ref()
-                    .and_then(|state| state.hover_state.as_ref())
-                    .cloned()
-            });
+            let hitbox_id = hitbox.id;
             let current_view = window.current_view();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                let hovered = hitbox.is_hovered(window);
-                let was_hovered = hover_state
-                    .as_ref()
-                    .is_some_and(|state| state.borrow().element);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
-                    if let Some(hover_state) = &hover_state {
-                        hover_state.borrow_mut().element = hovered;
-                        cx.notify(current_view);
-                    }
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let hovered = hitbox_id.is_hovered(window);
+                if hovered != hover_state.borrow().element {
+                    hover_state.borrow_mut().element = hovered;
+                    cx.notify(current_view);
                 }
             });
         }
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
-            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
+            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
                 let hover_state = element_state
                     .as_ref()
                     .and_then(|element| element.hover_state.as_ref())
@@ -2728,13 +2716,19 @@ impl Interactivity {
             }
         }
 
-        let drag_cursor_style = self.base_style.as_ref().mouse_cursor;
-
-        let mut drag_listener = mem::take(&mut self.drag_listener);
-        let drop_listeners = mem::take(&mut self.drop_listeners);
+        let (mut drag_listener, drop_listeners, can_drop_predicate) = self
+            .drag_drop
+            .as_mut()
+            .map(|drag| {
+                (
+                    drag.drag_listener.take(),
+                    mem::take(&mut drag.drop_listeners),
+                    drag.can_drop_predicate.take(),
+                )
+            })
+            .unwrap_or_default();
         let click_listeners = mem::take(&mut self.click_listeners);
         let aux_click_listeners = mem::take(&mut self.aux_click_listeners);
-        let can_drop_predicate = mem::take(&mut self.can_drop_predicate);
 
         if !drop_listeners.is_empty() {
             let hitbox = hitbox.clone();
@@ -2777,16 +2771,6 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
-                let pending_keyboard_down = element_state
-                    .pending_keyboard_down
-                    .get_or_insert_with(Default::default)
-                    .clone();
-
-                let clicked_state = element_state
-                    .clicked_state
-                    .get_or_insert_with(Default::default)
-                    .clone();
-
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
@@ -2802,10 +2786,15 @@ impl Interactivity {
                     }
                 });
 
-                window.on_mouse_event({
+                if drag_listener.is_some() {
+                    let clicked_state = element_state
+                        .clicked_state
+                        .get_or_insert_with(Default::default)
+                        .clone();
+                    let drag_cursor_style = self.base_style.mouse_cursor;
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let hitbox = hitbox.clone();
-                    move |event: &MouseMoveEvent, phase, window, cx| {
+                    let origin = hitbox.origin;
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             return;
                         }
@@ -2818,7 +2807,7 @@ impl Interactivity {
                             && mouse_down.button == MouseButton::Left
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
-                            let cursor_offset = event.position - hitbox.origin;
+                            let cursor_offset = event.position - origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
                                 cursor_offset,
@@ -2844,10 +2833,15 @@ impl Interactivity {
                             window.refresh();
                             cx.stop_propagation();
                         }
-                    }
-                });
+                    });
+                }
 
                 if is_focused {
+                    let pending_keyboard_down = element_state
+                        .pending_keyboard_down
+                        .get_or_insert_with(Default::default)
+                        .clone();
+
                     // Record the focus generation at which an enter/space key
                     // down event happened on this element. The next key up
                     // event will be mapped to a click event if both of the
@@ -2865,6 +2859,11 @@ impl Interactivity {
                                 let is_activation_key = (stroke.key.eq("enter")
                                     || stroke.key.eq("space"))
                                     && !stroke.modifiers.modified();
+                                // A repeat belongs to the press that started it, which may
+                                // have been on an element that has since lost focus.
+                                if is_activation_key && event.is_held {
+                                    return;
+                                }
                                 *pending_keyboard_down.borrow_mut() =
                                     is_activation_key.then_some(window.focus_generation());
                             }
@@ -3090,11 +3089,12 @@ impl Interactivity {
                 let active_group_hitbox = self
                     .group_active_style
                     .as_ref()
-                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, cx));
+                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
                 let hitbox = hitbox.clone();
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
                     if phase == DispatchPhase::Bubble && !window.default_prevented() {
                         let group_hovered = active_group_hitbox
+                            .as_ref()
                             .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
                         let element_hovered = hitbox.is_hovered(window);
                         if group_hovered || element_hovered {
@@ -3111,33 +3111,32 @@ impl Interactivity {
     }
 
     fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {
-        let key_down_listeners = mem::take(&mut self.key_down_listeners);
-        let key_up_listeners = mem::take(&mut self.key_up_listeners);
-        let modifiers_changed_listeners = mem::take(&mut self.modifiers_changed_listeners);
-        let action_listeners = mem::take(&mut self.action_listeners);
-        if let Some(context) = self.key_context.clone() {
+        let Some(keyboard) = self.keyboard.as_mut() else {
+            return;
+        };
+        if let Some(context) = keyboard.key_context.clone() {
             window.set_key_context(context);
         }
 
-        for listener in key_down_listeners {
+        for listener in keyboard.key_down_listeners.drain(..) {
             window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
                 listener(event, phase, window, cx);
             })
         }
 
-        for listener in key_up_listeners {
+        for listener in keyboard.key_up_listeners.drain(..) {
             window.on_key_event(move |event: &KeyUpEvent, phase, window, cx| {
                 listener(event, phase, window, cx);
             })
         }
 
-        for listener in modifiers_changed_listeners {
+        for listener in keyboard.modifiers_changed_listeners.drain(..) {
             window.on_modifiers_changed(move |event: &ModifiersChangedEvent, window, cx| {
                 listener(event, window, cx);
             })
         }
 
-        for (action_type, listener) in action_listeners {
+        for (action_type, listener) in keyboard.action_listeners.drain(..) {
             window.on_action(action_type, listener)
         }
     }
@@ -3146,7 +3145,7 @@ impl Interactivity {
         let group_hitbox = self
             .group_hover_style
             .as_ref()
-            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, cx));
+            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, window, cx));
 
         if let Some(group_hitbox) = group_hitbox {
             let was_hovered = group_hitbox.is_hovered(window);
@@ -3181,6 +3180,7 @@ impl Interactivity {
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
+            let viewport_size = hitbox.bounds.size;
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
@@ -3196,7 +3196,7 @@ impl Interactivity {
                 {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = event.delta.pixel_delta(line_height, viewport_size);
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -3207,12 +3207,22 @@ impl Interactivity {
                             .filter(&mut delta, event.touch_phase);
                     }
 
+                    // Input redirected to the other axis moves by that axis's page size,
+                    // e.g. a vertical page over a horizontal strip.
+                    let redirected_delta = match event.delta {
+                        ScrollDelta::Pages(_) => event.delta.pixel_delta(
+                            line_height,
+                            size(viewport_size.height, viewport_size.width),
+                        ),
+                        ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => delta,
+                    };
+
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
                         {
-                            delta.y
+                            redirected_delta.y
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -3224,7 +3234,7 @@ impl Interactivity {
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
                         {
-                            delta.x
+                            redirected_delta.x
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -3277,19 +3287,16 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
     ) -> Style {
-        window.with_optional_element_state(global_id, |element_state, window| {
-            let mut element_state =
-                element_state.map(|element_state| element_state.unwrap_or_default());
-            let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
-            (style, element_state)
+        window.with_optional_state_mut(global_id, |element_state, window| {
+            self.compute_style_internal(hitbox, element_state.as_deref(), window, cx)
         })
     }
 
-    /// Called from internal methods that have already called with_element_state.
+    /// Resolve styling using the state already checked out by the drawing phase.
     fn compute_style_internal(
         &self,
         hitbox: Option<&Hitbox>,
-        element_state: Option<&mut InteractiveElementState>,
+        element_state: Option<&InteractiveElementState>,
         window: &mut Window,
         cx: &mut App,
     ) -> Style {
@@ -3319,19 +3326,23 @@ impl Interactivity {
 
         if !cx.has_active_drag() {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
-                let is_group_hovered =
-                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
-                        !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
-                    } else if let Some(element_state) = element_state.as_ref() {
-                        !window.last_input_was_touch()
-                            && element_state
-                                .hover_state
-                                .as_ref()
-                                .map(|state| state.borrow().group)
-                                .unwrap_or(false)
-                    } else {
-                        false
-                    };
+                let is_group_hovered = if let Some(group_hitbox_id) =
+                    GroupHitboxes::get(&group_hover.group, window, cx)
+                {
+                    !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
+                } else if let Some(element_state) = element_state {
+                    // Layout runs before there is a hitbox, so it has to ignore hover after a key
+                    // press here, as `HitboxId::is_hovered` does for paint.
+                    !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
+                        && element_state
+                            .hover_state
+                            .as_ref()
+                            .map(|state| state.borrow().group)
+                            .unwrap_or(false)
+                } else {
+                    false
+                };
 
                 if is_group_hovered {
                     style.refine(&group_hover.style);
@@ -3341,8 +3352,9 @@ impl Interactivity {
             if let Some(hover_style) = self.hover_style.as_ref() {
                 let is_hovered = if let Some(hitbox) = hitbox {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
-                } else if let Some(element_state) = element_state.as_ref() {
+                } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -3360,20 +3372,24 @@ impl Interactivity {
 
         if let Some(hitbox) = hitbox
             && let Some(cursor_style) = cx.style_drag_over(|value, cx| {
-                if let Some(predicate) = &self.can_drop_predicate
+                let Some(drag) = &self.drag_drop else {
+                    return;
+                };
+                if let Some(predicate) = &drag.can_drop_predicate
                     && !predicate(value, window, cx)
                 {
                     return;
                 }
-                for (state_type, group_drag_style) in &self.group_drag_over_styles {
-                    if let Some(group_hitbox_id) = GroupHitboxes::get(&group_drag_style.group, cx)
+                for (state_type, group_drag_style) in &drag.group_drag_over_styles {
+                    if let Some(group_hitbox_id) =
+                        GroupHitboxes::get(&group_drag_style.group, window, cx)
                         && *state_type == value.type_id()
                         && group_hitbox_id.is_hovered(window)
                     {
                         style.refine(&group_drag_style.style);
                     }
                 }
-                for (state_type, build_drag_over_style) in &self.drag_over_styles {
+                for (state_type, build_drag_over_style) in &drag.drag_over_styles {
                     if *state_type == value.type_id() && hitbox.is_hovered(window) {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
@@ -3383,11 +3399,8 @@ impl Interactivity {
             style.mouse_cursor = cursor_style;
         }
 
-        if let Some(element_state) = element_state {
-            let clicked_state = element_state
-                .clicked_state
-                .get_or_insert_with(Default::default)
-                .borrow();
+        if let Some(clicked_state) = element_state.and_then(|state| state.clicked_state.as_ref()) {
+            let clicked_state = clicked_state.borrow();
             if clicked_state.group
                 && let Some(group) = self.group_active_style.as_ref()
             {
@@ -3405,71 +3418,8 @@ impl Interactivity {
     }
 
     pub(crate) fn write_a11y_info(&self, node: &mut accesskit::Node) {
-        if let Some(id) = &self.aria.author_id {
-            node.set_author_id(id.to_string());
-        }
-        if let Some(label) = &self.aria.label {
-            node.set_label(label.to_string());
-        }
-        if let Some(description) = &self.aria.description {
-            node.set_description(description.to_string());
-        }
-        if let Some(keyshortcuts) = &self.aria.keyshortcuts {
-            node.set_keyboard_shortcut(keyshortcuts.to_string());
-        }
-        if let Some(selected) = self.aria.selected {
-            node.set_selected(selected);
-        }
-        if self.aria.disabled {
-            node.set_disabled();
-        }
-        if let Some(expanded) = self.aria.expanded {
-            node.set_expanded(expanded);
-        }
-        if let Some(toggled) = self.aria.toggled {
-            node.set_toggled(toggled);
-        }
-        if let Some(value) = self.aria.numeric_value {
-            node.set_numeric_value(value);
-        }
-        if let Some(value) = self.aria.min_numeric_value {
-            node.set_min_numeric_value(value);
-        }
-        if let Some(value) = self.aria.max_numeric_value {
-            node.set_max_numeric_value(value);
-        }
-        if let Some(step) = self.aria.numeric_value_step {
-            node.set_numeric_value_step(step);
-        }
-        if let Some(value) = &self.aria.value {
-            node.set_value(value.to_string());
-        }
-        if let Some(placeholder) = &self.aria.placeholder {
-            node.set_placeholder(placeholder.to_string());
-        }
-        if let Some(orientation) = self.aria.orientation {
-            node.set_orientation(orientation);
-        }
-        if let Some(level) = self.aria.level {
-            node.set_level(level);
-        }
-        if let Some(position) = self.aria.position_in_set.and_then(|p| p.checked_sub(1)) {
-            node.set_position_in_set(position);
-        }
-        if let Some(size) = self.aria.size_of_set {
-            node.set_size_of_set(size);
-        }
-        if let Some(index) = self.aria.row_index {
-            node.set_row_index(index);
-        }
-        if let Some(index) = self.aria.column_index {
-            node.set_column_index(index);
-        }
-        if let Some(count) = self.aria.row_count {
-            node.set_row_count(count);
-        }
-        if let Some(count) = self.aria.column_count {
-            node.set_column_count(count);
+        if let Some(aria) = &self.aria {
+            aria.write_to(node);
         }
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
@@ -3479,6 +3429,77 @@ impl Interactivity {
         }
         for (action, _) in &self.a11y_action_listeners {
             node.add_action(*action);
+        }
+    }
+}
+
+impl AriaProperties {
+    fn write_to(&self, node: &mut accesskit::Node) {
+        if let Some(id) = &self.author_id {
+            node.set_author_id(id.to_string());
+        }
+        if let Some(label) = &self.label {
+            node.set_label(label.to_string());
+        }
+        if let Some(description) = &self.description {
+            node.set_description(description.to_string());
+        }
+        if let Some(keyshortcuts) = &self.keyshortcuts {
+            node.set_keyboard_shortcut(keyshortcuts.to_string());
+        }
+        if let Some(selected) = self.selected {
+            node.set_selected(selected);
+        }
+        if self.disabled {
+            node.set_disabled();
+        }
+        if let Some(expanded) = self.expanded {
+            node.set_expanded(expanded);
+        }
+        if let Some(toggled) = self.toggled {
+            node.set_toggled(toggled);
+        }
+        if let Some(value) = self.numeric_value {
+            node.set_numeric_value(value);
+        }
+        if let Some(value) = self.min_numeric_value {
+            node.set_min_numeric_value(value);
+        }
+        if let Some(value) = self.max_numeric_value {
+            node.set_max_numeric_value(value);
+        }
+        if let Some(step) = self.numeric_value_step {
+            node.set_numeric_value_step(step);
+        }
+        if let Some(value) = &self.value {
+            node.set_value(value.to_string());
+        }
+        if let Some(placeholder) = &self.placeholder {
+            node.set_placeholder(placeholder.to_string());
+        }
+        if let Some(orientation) = self.orientation {
+            node.set_orientation(orientation);
+        }
+        if let Some(level) = self.level {
+            node.set_level(level);
+        }
+        if let Some(position) = self.position_in_set.and_then(|p| p.checked_sub(1)) {
+            node.set_position_in_set(position);
+        }
+        if let Some(size) = self.size_of_set {
+            node.set_size_of_set(size);
+        }
+        if let Some(index) = self.row_index {
+            node.set_row_index(index);
+        }
+        if let Some(index) = self.column_index {
+            node.set_column_index(index);
+        }
+        if let Some(count) = self.row_count {
+            node.set_row_count(count);
+        }
+        if let Some(count) = self.column_count {
+            node.set_column_count(count);
         }
     }
 }
@@ -3535,26 +3556,77 @@ pub struct ElementHoverState {
     pub element: bool,
 }
 
+#[derive(Clone)]
+enum GroupHitbox {
+    Static(HitboxId),
+    Dynamic(Rc<Cell<HitboxId>>),
+}
+
+impl GroupHitbox {
+    fn is_hovered(&self, window: &Window) -> bool {
+        match self {
+            Self::Static(id) => id.is_hovered(window),
+            Self::Dynamic(cell) => cell.get().is_hovered(window),
+        }
+    }
+}
+
 #[derive(Default)]
-struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>);
+pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[(HitboxId, usize, bool); 1]>>);
 
 impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
-    fn get(name: &SharedString, cx: &mut App) -> Option<HitboxId> {
-        cx.default_global::<Self>()
+    fn get(name: &SharedString, window: &mut Window, cx: &mut App) -> Option<GroupHitbox> {
+        let Some((hitbox_id, push_depth, contains_mouse)) = cx
+            .default_global::<Self>()
             .0
             .get(name)
             .and_then(|bounds_stack| bounds_stack.last())
-            .cloned()
+            .copied()
+        else {
+            if window.invalidator.is_paint() {
+                window
+                    .rendered_frame
+                    .records
+                    .record_missing_outer_group(name);
+            }
+            return None;
+        };
+        if window.rendered_frame.records.depth() > push_depth {
+            let was_hovered = hitbox_id.is_hovered(window);
+            let cell = window.rendered_frame.records.bind_outer_group(
+                name,
+                hitbox_id,
+                push_depth,
+                contains_mouse,
+                was_hovered,
+            );
+            Some(GroupHitbox::Dynamic(cell))
+        } else {
+            Some(GroupHitbox::Static(hitbox_id))
+        }
     }
 
-    fn push(name: SharedString, hitbox_id: HitboxId, cx: &mut App) {
+    pub(crate) fn current_hitbox(name: &SharedString, cx: &App) -> Option<HitboxId> {
+        cx.try_global::<Self>()?
+            .0
+            .get(name)?
+            .last()
+            .map(|(id, _, _)| *id)
+    }
+
+    fn push(name: SharedString, hitbox: &Hitbox, window: &Window, cx: &mut App) {
+        let depth = window.rendered_frame.records.depth();
+        let contains_mouse = hitbox
+            .bounds
+            .intersect(&hitbox.content_mask.bounds)
+            .contains(&window.mouse_position());
         cx.default_global::<Self>()
             .0
             .entry(name)
             .or_default()
-            .push(hitbox_id);
+            .push((hitbox.id, depth, contains_mouse));
     }
 
     fn pop(name: &SharedString, cx: &mut App) {
@@ -4089,7 +4161,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(mouse_position, cx);
+            window.dispatch_mouse_move(mouse_position, cx);
             window.draw(cx).clear(cx);
         })
         .unwrap();
@@ -4221,7 +4293,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(inside, cx);
         })
         .unwrap();
         draw(cx);
@@ -4244,7 +4316,7 @@ mod tests {
         assert!(!hovered.get(), "an exited pointer hovers nothing");
 
         cx.update_window(any_window, |_, window, cx| {
-            window.simulate_mouse_move(inside, cx);
+            window.dispatch_mouse_move(inside, cx);
         })
         .unwrap();
         draw(cx);
@@ -4300,7 +4372,7 @@ mod tests {
     #[gpui::test]
     fn pointer_capture_keeps_move_and_up_outside_bounds(cx: &mut TestAppContext) {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let (_view, cx) = cx.add_window_view({
+        let (_view, mut cx) = cx.add_window_view({
             let events = events.clone();
             move |_, _| PointerCaptureView {
                 removed: false,
@@ -4331,7 +4403,7 @@ mod tests {
     #[gpui::test]
     fn pointer_capture_releases_when_element_is_not_painted(cx: &mut TestAppContext) {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let (view, cx) = cx.add_window_view({
+        let (view, mut cx) = cx.add_window_view({
             let events = events.clone();
             move |_, _| PointerCaptureView {
                 removed: false,
@@ -4343,7 +4415,7 @@ mod tests {
             MouseButton::Left,
             Modifiers::none(),
         );
-        view.update(cx, |view, cx| {
+        view.update(&mut cx, |view, cx| {
             view.removed = true;
             cx.notify();
         });
@@ -4399,7 +4471,7 @@ mod tests {
 
         let outer = ScrollHandle::new();
         let inner = ScrollHandle::new();
-        let (_view, cx) = cx.add_window_view({
+        let (_view, mut cx) = cx.add_window_view({
             let outer = outer.clone();
             let inner = inner.clone();
             move |_, _| NestedVerticalScrollView { outer, inner }
@@ -4422,33 +4494,33 @@ mod tests {
 
         // Gesture 1 (trackpad flick down inside inner): inner has scroll_max = 60.
         // Hitting bottom + continuing finger motion + momentum MUST stay latched to inner.
-        send(cx, -40., crate::TouchPhase::Started, None);
+        send(&mut cx, -40., crate::TouchPhase::Started, None);
         assert_eq!(inner.offset().y, px(-40.));
         assert_eq!(outer.offset().y, px(0.));
 
-        send(cx, -40., crate::TouchPhase::Moved, None);
+        send(&mut cx, -40., crate::TouchPhase::Moved, None);
         assert_eq!(inner.offset().y, px(-60.));
         assert_eq!(outer.offset().y, px(0.));
 
-        send(cx, -40., crate::TouchPhase::Moved, None);
+        send(&mut cx, -40., crate::TouchPhase::Moved, None);
         assert_eq!(inner.offset().y, px(-60.));
         assert_eq!(outer.offset().y, px(0.));
 
-        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(&mut cx, 0., crate::TouchPhase::Ended, None);
         send(
-            cx,
+            &mut cx,
             -50.,
             crate::TouchPhase::Moved,
             Some(crate::TouchPhase::Started),
         );
         send(
-            cx,
+            &mut cx,
             -50.,
             crate::TouchPhase::Moved,
             Some(crate::TouchPhase::Moved),
         );
         send(
-            cx,
+            &mut cx,
             0.,
             crate::TouchPhase::Ended,
             Some(crate::TouchPhase::Ended),
@@ -4457,27 +4529,27 @@ mod tests {
         assert_eq!(outer.offset().y, px(0.));
 
         // Gesture 2 (new trackpad swipe while inner is already at bottom): latches outer.
-        send(cx, -40., crate::TouchPhase::Started, None);
+        send(&mut cx, -40., crate::TouchPhase::Started, None);
         assert_eq!(inner.offset().y, px(-60.));
         assert_eq!(outer.offset().y, px(-40.));
-        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(&mut cx, 0., crate::TouchPhase::Ended, None);
 
         // Gesture 3 (new trackpad flick up): inner can scroll up -> latches inner;
         // remaining swipe + upward momentum stop at inner top without moving outer.
-        send(cx, 60., crate::TouchPhase::Started, None);
+        send(&mut cx, 60., crate::TouchPhase::Started, None);
         assert_eq!(inner.offset().y, px(0.));
         assert_eq!(outer.offset().y, px(-40.));
 
-        send(cx, 50., crate::TouchPhase::Moved, None);
-        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(&mut cx, 50., crate::TouchPhase::Moved, None);
+        send(&mut cx, 0., crate::TouchPhase::Ended, None);
         send(
-            cx,
+            &mut cx,
             80.,
             crate::TouchPhase::Moved,
             Some(crate::TouchPhase::Started),
         );
         send(
-            cx,
+            &mut cx,
             0.,
             crate::TouchPhase::Ended,
             Some(crate::TouchPhase::Ended),
@@ -4486,7 +4558,7 @@ mod tests {
         assert_eq!(outer.offset().y, px(-40.));
 
         // Gesture 4 (new trackpad swipe up while inner is already at top): chains to outer.
-        send(cx, 40., crate::TouchPhase::Started, None);
+        send(&mut cx, 40., crate::TouchPhase::Started, None);
         assert_eq!(inner.offset().y, px(0.));
         assert_eq!(outer.offset().y, px(0.));
     }
@@ -4530,7 +4602,7 @@ mod tests {
 
         let outer = ScrollHandle::new();
         let inner = ScrollHandle::new();
-        let (_view, cx) = cx.add_window_view({
+        let (_view, mut cx) = cx.add_window_view({
             let outer = outer.clone();
             let inner = inner.clone();
             move |_, _| OuterOverInnerView { outer, inner }
@@ -4611,7 +4683,7 @@ mod tests {
 
         let outer = ScrollHandle::new();
         let inner = ScrollHandle::new();
-        let (_view, cx) = cx.add_window_view({
+        let (_view, mut cx) = cx.add_window_view({
             let outer = outer.clone();
             let inner = inner.clone();
             move |_, _| NestedView { outer, inner }
@@ -4630,22 +4702,21 @@ mod tests {
         };
 
         // Rapid discrete wheel ticks hit inner bottom (-60); immediate extra tick stays latched to inner.
-        wheel(cx, 50., -40.);
-        wheel(cx, 50., -40.);
-        wheel(cx, 50., -40.);
+        wheel(&mut cx, 50., -40.);
+        wheel(&mut cx, 50., -40.);
+        wheel(&mut cx, 50., -40.);
         assert_eq!(inner.offset().y, px(-60.));
         assert_eq!(outer.offset().y, px(0.));
 
         // After pausing past the discrete latch timeout, next wheel tick chains to outer.
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(300));
-        wheel(cx, 50., -40.);
+        cx.advance_clock(std::time::Duration::from_millis(300));
+        wheel(&mut cx, 50., -40.);
         assert_eq!(inner.offset().y, px(-60.));
         assert_eq!(outer.offset().y, px(-40.));
 
         // Moving the mouse past slop releases the discrete latch immediately so scrolling up hits inner.
         cx.simulate_mouse_move(point(px(80.), px(50.)), None, Modifiers::none());
-        wheel(cx, 80., 60.);
+        wheel(&mut cx, 80., 60.);
         assert_eq!(inner.offset().y, px(0.));
         assert_eq!(outer.offset().y, px(-40.));
     }
@@ -4688,7 +4759,7 @@ mod tests {
 
         let outer = ScrollHandle::new();
         let inner = ScrollHandle::new();
-        let (_view, cx) = cx.add_window_view({
+        let (_view, mut cx) = cx.add_window_view({
             let outer = outer.clone();
             let inner = inner.clone();
             move |_, _| HorizontalInVerticalView { outer, inner }
@@ -4759,7 +4830,7 @@ mod tests {
         let outer = ScrollHandle::new();
         let inner = ScrollHandle::new();
         let saw_wheel = Rc::new(Cell::new(false));
-        let (_view, cx) = cx.add_window_view({
+        let (_view, mut cx) = cx.add_window_view({
             let outer = outer.clone();
             let inner = inner.clone();
             let saw_wheel = saw_wheel.clone();
@@ -4785,6 +4856,187 @@ mod tests {
         assert_eq!(inner.offset().y, px(-30.));
         assert_eq!(outer.offset().y, px(0.));
     }
+    #[gpui::test]
+    fn cold_fields_allocate_lazily_in_the_current_scope(cx: &mut App) {
+        let mut outside = div().id("outside").aria_label("persistent");
+        assert!(matches!(
+            outside.interactivity().aria,
+            Some(ElementBox::Heap(_))
+        ));
+        let mut row = div().id("row");
+        let scope = crate::window::ElementArenaScope::enter(&cx.element_arena);
+        let plain = row.interactivity();
+        assert!(plain.aria.is_none() && plain.keyboard.is_none() && plain.drag_drop.is_none());
+
+        let mut row = row
+            .aria_label("row")
+            .key_context("Row")
+            .on_drop::<()>(|_, _, _| {});
+        let configured = row.interactivity();
+        assert!(matches!(configured.aria, Some(ElementBox::Arena(_))));
+        assert!(matches!(configured.keyboard, Some(ElementBox::Arena(_))));
+        assert!(matches!(configured.drag_drop, Some(ElementBox::Arena(_))));
+
+        scope.exit(&cx.element_arena).clear(cx);
+        let mut node = accesskit::Node::new(accesskit::Role::Button);
+        outside.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some("persistent"));
+    }
+
+    #[gpui::test]
+    fn conditional_styles_use_the_element_arena(cx: &mut App) {
+        let mut outside = div().hover(|style| style);
+        let scope = crate::window::ElementArenaScope::enter(&cx.element_arena);
+        let mut row = div()
+            .id("row")
+            .hover(|style| {
+                let _child = div();
+                style
+            })
+            .focus(|style| style)
+            .in_focus(|style| style)
+            .focus_visible(|style| style)
+            .active(|style| style)
+            .group_hover("rows", |style| style)
+            .group_active("rows", |style| style)
+            .group_drag_over::<()>("rows", |style| style);
+        let row = row.interactivity();
+        for style in [
+            row.hover_style.as_ref().unwrap(),
+            row.focus_style.as_ref().unwrap(),
+            row.in_focus_style.as_ref().unwrap(),
+            row.focus_visible_style.as_ref().unwrap(),
+            row.active_style.as_ref().unwrap(),
+            &row.group_hover_style.as_ref().unwrap().style,
+            &row.group_active_style.as_ref().unwrap().style,
+            &row.drag_drop.as_ref().unwrap().group_drag_over_styles[0]
+                .1
+                .style,
+        ] {
+            assert!(matches!(style, ElementBox::Arena(_)));
+        }
+        scope.exit(&cx.element_arena).clear(cx);
+        assert!(matches!(
+            outside.interactivity().hover_style,
+            Some(ElementBox::Heap(_))
+        ));
+    }
+
+    #[gpui::test]
+    fn interaction_state_is_allocated_only_for_installed_handlers(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().id("label"))
+                    .child(div().id("button").on_click(|_, _, _| {}))
+                    .child(canvas(
+                        |_, _, _| (),
+                        |_, _, window, _| {
+                            for id in ["label", "button"] {
+                                window.with_global_id(id.into(), |global_id, window| {
+                                    window.with_element_state::<InteractiveElementState, _>(
+                                        global_id,
+                                        |state, _| {
+                                            let state = state.unwrap();
+                                            assert_eq!(
+                                                state.clicked_state.is_some(),
+                                                id == "button"
+                                            );
+                                            assert!(state.pending_keyboard_down.is_none());
+                                            ((), state)
+                                        },
+                                    );
+                                });
+                            }
+                        },
+                    ))
+            }
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn clickable_cursor_needs_no_mouse_move_listeners(cx: &mut TestAppContext) {
+        struct Button(Rc<Cell<usize>>);
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let listeners = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.rendered_frame.records.count_mouse_listeners()
+        });
+        let position = point(px(10.), px(10.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.cursor_style(window)),
+            Some(crate::CursorStyle::PointingHand)
+        );
+        cx.simulate_click(position, Modifiers::default());
+        assert_eq!(clicks.get(), 1);
+        // Only down/up for click and active state, not hover or drag movement.
+        assert!(listeners <= 4, "registered {listeners} listeners");
+    }
+
+    #[gpui::test]
+    fn mouse_listeners_survive_arena_clear_in_dispatch_order(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let events = self.0.clone();
+                    move |_: &MouseDownEvent, _: &mut Window, _: &mut App| {
+                        events.borrow_mut().push(name)
+                    }
+                };
+                div()
+                    .size(px(50.))
+                    .capture_any_mouse_down(record("capture 1"))
+                    .on_any_mouse_down(record("bubble 1"))
+                    .on_mouse_move(|_, _, _| panic!("wrong event type"))
+                    .capture_any_mouse_down(record("capture 2"))
+                    .on_any_mouse_down(record("bubble 2"))
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window(|_, _| View(events.clone()));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            ["capture 1", "capture 2", "bubble 2", "bubble 1"]
+        );
+    }
+
     struct GroupHoverTestView {
         render_count: Rc<Cell<usize>>,
         anonymous_paint_count: Rc<Cell<usize>>,
@@ -4857,9 +5109,10 @@ mod tests {
 
         let move_mouse = |cx: &mut TestAppContext, position| {
             cx.update_window(window, |_, window, cx| {
-                window.simulate_mouse_move(position, cx)
+                window.dispatch_mouse_move(position, cx)
             })
             .unwrap();
+            cx.run_frame();
         };
 
         let initial_render_count = render_count.get();
@@ -4923,7 +5176,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
         assert!(hover_transitions.borrow().is_empty());
@@ -4963,7 +5216,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -4972,6 +5225,96 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    /// White text on black, swapped while hovered. The underline takes the text color.
+    struct HoverColorsTestRow {
+        group: bool,
+    }
+
+    impl Render for HoverColorsTestRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let swap = |style: StyleRefinement| style.bg(crate::white()).text_color(crate::black());
+            let row = div()
+                .id("row")
+                .size_full()
+                .bg(crate::black())
+                .text_color(crate::white())
+                .underline()
+                .child("Row");
+            div().size_full().group("list").child(if self.group {
+                row.group_hover("list", swap)
+            } else {
+                row.hover(swap)
+            })
+        }
+    }
+
+    struct HoverColorsTestView {
+        row: crate::Entity<HoverColorsTestRow>,
+        cached: bool,
+    }
+
+    impl Render for HoverColorsTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row = crate::AnyView::from(self.row.clone());
+            let size = StyleRefinement::default().w(px(100.)).h(px(40.));
+            div().size_full().child(if self.cached {
+                row.cached(size).into_any_element()
+            } else {
+                div().w(px(100.)).h(px(40.)).child(row).into_any_element()
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn hover_text_and_background_agree_after_key_press(cx: &mut TestAppContext) {
+        let normal = (crate::black().into(), crate::white());
+        let hovered = (crate::white().into(), crate::black());
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(300.), px(300.));
+
+        for (group, cached) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, mut cx) = cx.add_window_view(|_, cx| HoverColorsTestView {
+                row: cx.new(|_| HoverColorsTestRow { group }),
+                cached,
+            });
+            // Draws any pending frame, then returns the row's background and text color.
+            let painted_colors = |cx: &mut VisualTestContext| {
+                cx.run_frame();
+                cx.update(|window, _| {
+                    let (quads, underlines) = (window.painted_quads(), window.painted_underlines());
+                    assert_eq!((quads.len(), underlines.len()), (1, 1));
+                    (quads[0].background, underlines[0].color)
+                })
+            };
+            let case = format!("group hover: {group}, cached view: {cached}");
+
+            // The simulated pointer starts at the origin, over the row. Redraw after moving it
+            // away, so that no hover is left from the first frame.
+            cx.simulate_mouse_move(outside, None, Modifiers::default());
+            cx.update(|window, _| window.refresh());
+            assert_eq!(painted_colors(&mut cx), normal, "{case}");
+            cx.simulate_mouse_move(inside, None, Modifiers::default());
+            assert_eq!(painted_colors(&mut cx), hovered, "{case}");
+
+            // The pointer rests on the row while a key goes down.
+            cx.simulate_keystrokes("a");
+            assert_eq!(painted_colors(&mut cx), normal, "{case}");
+
+            // Keep keyboard focus during trackpad jitter. Both colors must switch
+            // together when movement passes the window's 8px threshold.
+            for distance in [1., 8.] {
+                cx.simulate_mouse_move(
+                    inside + point(px(distance), px(0.)),
+                    None,
+                    Modifiers::default(),
+                );
+                assert_eq!(painted_colors(&mut cx), normal, "{case}");
+            }
+            cx.simulate_mouse_move(inside + point(px(9.), px(0.)), None, Modifiers::default());
+            assert_eq!(painted_colors(&mut cx), hovered, "{case}");
+        }
     }
 
     struct HoverListenerModeLayoutTestView {
@@ -5012,7 +5355,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(pointer_position, cx);
+            window.dispatch_mouse_move(pointer_position, cx);
         })
         .unwrap();
         assert!(hover_transitions.borrow().is_empty());
@@ -5034,13 +5377,13 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true]);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.simulate_mouse_move(point(px(30.), px(10.)), cx);
+            window.dispatch_mouse_move(point(px(30.), px(10.)), cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
 
         cx.update_window(any_window, |_, window, cx| {
-            window.simulate_mouse_move(pointer_position, cx);
+            window.dispatch_mouse_move(pointer_position, cx);
             window.dispatch_event(
                 MouseExitEvent {
                     position: pointer_position,
@@ -5071,7 +5414,7 @@ mod tests {
 
         cx.update_window(any_window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_mouse_move(mouse_position, cx);
+            window.dispatch_mouse_move(mouse_position, cx);
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
@@ -5320,7 +5663,7 @@ mod tests {
         #[strategy = 1..120u16] viewport: u16,
         target: proptest::sample::Index,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let list = UniformListScrollHandle::new();
         let uniform = list.0.borrow().base_handle.clone();
         let column = ScrollColumn {
@@ -5377,7 +5720,7 @@ mod tests {
         #[strategy = 0..5u16] padding: u16,
         #[strategy = 0..500u16] offset: u16,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let heights = heights
             .into_iter()
             .map(|h| px(f32::from(h)))
@@ -5405,8 +5748,63 @@ mod tests {
     }
 
     #[gpui::test]
+    fn group_drag_over_applies_to_elements_without_other_interactivity(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div().size(px(50.)).group("target").child(
+                            div()
+                                .size(px(10.))
+                                .bg(crate::red())
+                                .group_drag_over::<DraggedItem>("target", |style| {
+                                    style.bg(crate::blue())
+                                }),
+                        ),
+                    )
+            }
+        }
+
+        fn paints(cx: &mut VisualTestContext, color: crate::Hsla) -> bool {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == color.into())
+            })
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
+        let left = crate::MouseButton::Left;
+        cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(15.), px(15.)), left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
+
+        // Over the group, but not over the styled child.
+        cx.simulate_mouse_move(point(px(40.), px(60.)), left, Modifiers::none());
+        assert!(paints(cx, crate::blue()) && !paints(cx, crate::red()));
+
+        cx.simulate_mouse_move(point(px(200.), px(200.)), left, Modifiers::none());
+        assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
+    }
+
+    #[gpui::test]
     fn scroll_handle_skips_rows_outside_the_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             origin: point(px(7.), px(31.)),
             height: px(20.),
@@ -5430,7 +5828,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_ignores_collapsed_rows_inside_gaps(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(23.),
             padding: px(2.),
@@ -5448,7 +5846,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_reveals_or_aligns_and_clamps_after_removal(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(40.),
             ..Default::default()
@@ -5523,15 +5921,14 @@ mod tests {
         let anchor = ScrollAnchor::for_handle(inner.clone());
         let target = Rc::new(Cell::new(px(0.)));
         inner.set_offset(point(px(0.), px(-20.4)));
-        let (_, cx) = cx.add_window_view(|_, _| Nested {
+        let (_, mut cx) = cx.add_window_view(|_, _| Nested {
             outer: outer.clone(),
             inner: inner.clone(),
             anchor: anchor.clone(),
             target: target.clone(),
         });
         cx.simulate_scale_factor_change(1.);
-        let window = cx.update(|window, _| window.window_handle());
-        let platform = cx.test_window(window);
+        let platform = cx.platform_window();
         for offset in [-25.4, -25.4, 0.] {
             outer.set_offset(point(px(0.), px(offset)));
             cx.update(|window, cx| {
@@ -5549,7 +5946,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_aligns_oversized_child_to_top_left(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         let origin = point(px(7.), px(11.));
         handle.scroll_to_item(0);
@@ -5603,7 +6000,6 @@ mod tests {
             })
             .unwrap();
         test_app
-            .dispatcher
             .advance_clock(GestureTuning::default().long_press_duration + Duration::from_millis(1));
         test_app.run_until_parked();
 
@@ -5750,9 +6146,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5760,7 +6154,7 @@ mod tests {
             Some(ActiveTooltip::WaitingForShow { .. })
         ));
 
-        test_app.dispatcher.advance_clock(extra_delay);
+        test_app.advance_clock(extra_delay);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5776,9 +6170,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5824,9 +6216,7 @@ mod tests {
 
         assert!(active_tooltip.borrow().is_none());
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(active_tooltip.borrow().is_none());
@@ -5835,9 +6225,7 @@ mod tests {
     #[test]
     fn tooltip_hides_when_parent_clips_the_pointer() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         let active_tooltip = captured_active_tooltip
@@ -5873,7 +6261,7 @@ mod tests {
                     .unwrap()
                     .update(cx, |owner, _| owner.hoverable = true);
                 window.draw(cx).clear(cx);
-                window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+                window.dispatch_mouse_move(point(px(10.), px(10.)), cx);
             })
             .unwrap();
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
@@ -5892,9 +6280,7 @@ mod tests {
                 window.draw(cx).clear(cx);
             })
             .unwrap();
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app
             .update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
@@ -5909,10 +6295,9 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .dispatcher
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
+        test_app.run_frame();
 
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -5933,6 +6318,7 @@ mod tests {
             })
             .unwrap();
 
+        test_app.run_frame();
         assert!(active_tooltip.borrow().is_none());
     }
 
@@ -6148,18 +6534,19 @@ mod tests {
 
     #[test]
     fn test_write_a11y_info_string_and_numeric_properties() {
-        let mut interactivity = Interactivity::default();
-        interactivity.aria.author_id = Some("settings.buffer-font-size".into());
-        interactivity.aria.label = Some("Buffer Font Size".into());
-        interactivity.aria.value = Some("15".into());
-        interactivity.aria.placeholder = Some("Search".into());
-        interactivity.aria.numeric_value = Some(15.0);
-        interactivity.aria.min_numeric_value = Some(6.0);
-        interactivity.aria.max_numeric_value = Some(72.0);
-        interactivity.aria.numeric_value_step = Some(1.0);
+        let element = div()
+            .id("spin")
+            .accessibility_id("settings.buffer-font-size")
+            .aria_label("Buffer Font Size")
+            .aria_value("15")
+            .aria_placeholder("Search")
+            .aria_numeric_value(15.0)
+            .aria_min_numeric_value(6.0)
+            .aria_max_numeric_value(72.0)
+            .aria_numeric_value_step(1.0);
 
         let mut node = accesskit::Node::new(accesskit::Role::SpinButton);
-        interactivity.write_a11y_info(&mut node);
+        element.write_a11y_info(&mut node);
 
         assert_eq!(node.author_id(), Some("settings.buffer-font-size"));
         assert_eq!(node.label(), Some("Buffer Font Size"));
@@ -6275,13 +6662,27 @@ mod tests {
     }
 
     fn key_down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+        dispatch_key_down(cx, window, key, false);
+    }
+
+    /// A key-down the platform generated by auto-repeating a held key.
+    fn key_repeat(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+        dispatch_key_down(cx, window, key, true);
+    }
+
+    fn dispatch_key_down(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        key: &str,
+        is_held: bool,
+    ) {
         let os = cx.read(|cx| cx.platform_info().os);
         let keystroke = Keystroke::parse_with_os(key, os).unwrap();
         cx.update_window(window, |_, window, cx| {
             window.dispatch_event(
                 KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                     prefer_character_input: false,
                 }
                 .to_platform_input(),
@@ -6309,7 +6710,7 @@ mod tests {
             cx.update_window(window, |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let position = point(px(10.), px(10.));
-                window.simulate_mouse_move(position, cx);
+                window.dispatch_mouse_move(position, cx);
                 window.dispatch_event(
                     MouseDownEvent {
                         position,
@@ -6377,6 +6778,49 @@ mod tests {
 
         // ...so neither element is clicked: "a" never saw the up, and "b"
         // never saw the down.
+        assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    /// An auto-repeat of a key that was pressed on another element must not
+    /// arm the newly focused element, so releasing the key doesn't click it.
+    #[test]
+    fn keyboard_activation_ignores_repeats_after_focus_change() {
+        let (mut cx, window, clicks, focus_a, focus_b) = setup_keyboard_activation_test();
+
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "enter");
+        focus_and_draw(&mut cx, window, &focus_b);
+        key_repeat(&mut cx, window, "enter");
+        key_up(&mut cx, window, "enter");
+
+        assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    /// Holding an activation key on one element still clicks it once on release.
+    #[test]
+    fn keyboard_activation_survives_its_own_repeats() {
+        let (mut cx, window, clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "space");
+        key_repeat(&mut cx, window, "space");
+        key_repeat(&mut cx, window, "space");
+        key_up(&mut cx, window, "space");
+
+        assert_eq!(*clicks.borrow(), vec!["a"]);
+    }
+
+    /// Repeats of another held key still cancel the activation, like its first press.
+    #[test]
+    fn keyboard_activation_cleared_by_repeats_of_another_key() {
+        let (mut cx, window, clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "a");
+        key_down(&mut cx, window, "enter");
+        key_repeat(&mut cx, window, "a");
+        key_up(&mut cx, window, "enter");
+
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
     }
 
@@ -6543,7 +6987,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| {
             TrackedTabOrder([
                 cx.focus_handle().tab_index(2).tab_stop(true),
                 cx.focus_handle().tab_index(1).tab_stop(false),
@@ -6569,10 +7013,73 @@ mod tests {
     }
 
     #[gpui::test]
+    fn padding_across_zero_does_not_create_scroll_overflow(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.));
+        let handle = ScrollHandle::new();
+        cx.draw(Point::default(), size(px(128.), px(128.)), |_, cx| {
+            let container = div()
+                .id("container")
+                .absolute()
+                .top(crate::relative(-0.5 / 128.))
+                .size(px(64.))
+                .pt(px(2.))
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(div().size_full());
+            ScrollView::wrap(div().size_full().child(container), cx)
+        });
+        let child = handle.bounds_for_item(0).unwrap();
+        assert_eq!(child.top() - handle.bounds().top(), px(1.));
+        assert_eq!(child.bottom(), handle.bounds().bottom());
+        assert_eq!(handle.max_offset().y, px(0.));
+    }
+
+    #[gpui::test]
+    fn scroll_extent_uses_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        cx.draw(Point::default(), size(px(400.), px(100.)), |_, cx| {
+            let container = div()
+                .id("container")
+                .w(px(200.))
+                .h(px(100.))
+                .py(crate::relative(0.1))
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(div().w_full().h(px(60.)));
+            ScrollView::wrap(div().size_full().child(container), cx)
+        });
+        assert_eq!(handle.bounds_for_item(0).unwrap().top(), px(40.));
+        assert_eq!(handle.max_offset().y, px(40.));
+    }
+
+    #[gpui::test]
+    fn lists_use_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();
+        let handle = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(400.), px(100.)), |_, cx| {
+            let list = crate::list(state.clone(), |_, _, _| div().h(px(20.)).into_any())
+                .size_full()
+                .py(crate::relative(0.1));
+            let uniform = crate::uniform_list("rows", 3, |range, _, _| {
+                range.map(|_| div().h(px(20.))).collect()
+            })
+            .track_scroll(&handle)
+            .size_full()
+            .py(crate::relative(0.1));
+            ScrollView::wrap(div().size_full().flex().child(list).child(uniform), cx)
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(40.));
+        assert_eq!(handle.0.borrow().base_handle.max_offset().y, px(40.));
+    }
+
+    #[gpui::test]
     fn test_fractional_padding_does_not_make_a_fitting_container_scrollable(
         cx: &mut TestAppContext,
     ) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         // 4.25px of padding snaps to 4px in layout, so a 42px child fits exactly.
         cx.draw(Point::default(), size(px(100.), px(50.)), |_, cx| {
@@ -6638,19 +7145,20 @@ mod tests {
             (5, -500., px(-100.), &[px(-100.)]),
             (5, -30., px(-30.), &[px(-30.)]),
         ] {
-            let (strip, cx) = cx.add_window_view(|_, _| ScrollStrip {
+            let (strip, mut cx) = cx.add_window_view(|_, _| ScrollStrip {
                 handle: ScrollHandle::new(),
                 item_count,
                 rendered_offsets: Vec::new(),
             });
             let mut scroll = |delta_x, rendered: &[Pixels]| {
-                let before = strip.read_with(cx, |strip, _| strip.rendered_offsets.len());
+                let before = strip.read_with(&cx, |strip, _| strip.rendered_offsets.len());
                 cx.simulate_event(ScrollEvent {
                     position: point(px(50.), px(10.)),
                     delta: ScrollDelta::Pixels(point(px(delta_x), px(0.))),
                     ..Default::default()
                 });
-                strip.read_with(cx, |strip, _| {
+                cx.run_frame();
+                strip.read_with(&cx, |strip, _| {
                     assert_eq!(
                         &strip.rendered_offsets[before..],
                         rendered,
@@ -6690,13 +7198,14 @@ mod tests {
             touch_phase,
             ..Default::default()
         });
+        cx.run_frame();
         cx.debug_bounds("content").unwrap().origin
     }
 
     #[gpui::test]
     fn scroll_routes_input_to_enabled_axes(cx: &mut TestAppContext) {
         let mut check = |build, cases: &[(ScrollDelta, Point<f32>)]| {
-            let (_, cx) = cx.add_window_view(|_, _| ScrollViewport { build });
+            let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport { build });
             let mut origin = cx.debug_bounds("content").unwrap().origin;
             for &(delta, expected) in cases {
                 let next = scroll_content(cx, delta, TouchPhase::Started);
@@ -6710,6 +7219,8 @@ mod tests {
         let mostly_y = ScrollDelta::Pixels(point(px(-4.), px(-10.)));
         let equal = ScrollDelta::Pixels(point(px(-8.), px(-8.)));
         let wheel = ScrollDelta::Lines(point(0., -1.));
+        let page_x = ScrollDelta::Pages(point(-1., 0.));
+        let page_y = ScrollDelta::Pages(point(0., -1.));
         check(
             || div().id("x").overflow_x_scroll(),
             &[
@@ -6717,6 +7228,7 @@ mod tests {
                 (vertical, point(-10., 0.)),
                 (mostly_y, point(-4., 0.)),
                 (wheel, point(-20., 0.)),
+                (page_x, point(-100., 0.)),
             ],
         );
         check(
@@ -6725,6 +7237,7 @@ mod tests {
                 (vertical, point(0., -10.)),
                 (horizontal, point(0., -10.)),
                 (mostly_x, point(0., -4.)),
+                (page_y, point(0., -100.)),
             ],
         );
         check(
@@ -6734,6 +7247,7 @@ mod tests {
                 (wheel, point(0., 0.)),
                 (mostly_y, point(0., 0.)),
                 (mostly_x, point(-10., 0.)),
+                (page_y, point(0., 0.)),
             ],
         );
         check(
@@ -6742,6 +7256,7 @@ mod tests {
                 (horizontal, point(0., 0.)),
                 (mostly_x, point(0., 0.)),
                 (wheel, point(0., -20.)),
+                (page_x, point(0., 0.)),
             ],
         );
         check(
@@ -6767,7 +7282,7 @@ mod tests {
     fn scroll_axis_lock_survives_redraws_until_direction_changes_or_gesture_ends(
         cx: &mut TestAppContext,
     ) {
-        let (_, cx) = cx.add_window_view(|_, _| ScrollViewport {
+        let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport {
             build: || {
                 let mut viewport = div().id("both").overflow_scroll().restrict_scroll_to_axis();
                 viewport.style().allow_concurrent_scroll = Some(true);
@@ -6796,6 +7311,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn redirected_page_scroll_moves_by_the_scrolled_axis_extent(cx: &mut TestAppContext) {
+        struct Viewport {
+            build: fn() -> Stateful<Div>,
+        }
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.build)().child(
+                    div()
+                        .flex_none()
+                        .size(px(2000.))
+                        .debug_selector(|| "content".into()),
+                )
+            }
+        }
+
+        let vertical_page = ScrollDelta::Pages(point(0., -1.));
+        let horizontal_page = ScrollDelta::Pages(point(-1., 0.));
+        let wide: fn() -> Stateful<Div> =
+            || div().id("wide").w(px(300.)).h(px(30.)).overflow_x_scroll();
+        let tall: fn() -> Stateful<Div> =
+            || div().id("tall").w(px(30.)).h(px(300.)).overflow_y_scroll();
+        for (build, delta, expected) in [
+            (wide, vertical_page, point(-300., 0.)),
+            (wide, horizontal_page, point(-300., 0.)),
+            (tall, horizontal_page, point(0., -300.)),
+            (tall, vertical_page, point(0., -300.)),
+        ] {
+            let (_, ref mut cx) = cx.add_window_view(|_, _| Viewport { build });
+            let before = cx.debug_bounds("content").unwrap().origin;
+            let after = scroll_content(cx, delta, TouchPhase::Moved);
+            assert_eq!(after - before, expected.map(px), "input: {delta:?}");
+        }
+    }
+
+    #[gpui::test]
     fn embedded_wheel_stays_in_untracked_child_until_gesture_ends(cx: &mut TestAppContext) {
         struct Nested;
         impl Render for Nested {
@@ -6816,15 +7367,15 @@ mod tests {
                     .child(div().h(px(100.)))
             }
         }
-        let (_, cx) = cx.add_window_view(|_, _| Nested);
+        let (_, mut cx) = cx.add_window_view(|_, _| Nested);
         let wheel = ScrollDelta::Pixels(point(px(0.), px(-20.)));
         for _ in 0..2 {
-            let content = scroll_content(cx, wheel, TouchPhase::Moved);
+            let content = scroll_content(&mut cx, wheel, TouchPhase::Moved);
             assert_eq!(cx.debug_bounds("inner").unwrap().top(), px(0.));
             assert_eq!(content.y, px(-20.));
         }
-        cx.executor().advance_clock(Duration::from_millis(300));
-        let content = scroll_content(cx, wheel, TouchPhase::Moved);
+        cx.advance_clock(Duration::from_millis(300));
+        let content = scroll_content(&mut cx, wheel, TouchPhase::Moved);
         assert_eq!(cx.debug_bounds("inner").unwrap().top(), px(-20.));
         assert_eq!(content.y, px(-40.));
     }
@@ -6851,7 +7402,7 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| Nested);
+        let (_, ref mut cx) = cx.add_window_view(|_, _| Nested);
         for (delta, outer, inner) in [(-20., -20., -20.), (-10., -30., -20.), (10., -20., -10.)] {
             let content = scroll_content(
                 cx,
@@ -6895,7 +7446,7 @@ mod tests {
             (point(-250., -250.), point(0., 0.), point(-250., -250.)),
         ] {
             let handle = ScrollHandle::new();
-            let (view, cx) = cx.add_window_view(|_, _| Viewport {
+            let (view, ref mut cx) = cx.add_window_view(|_, _| Viewport {
                 handle: handle.clone(),
                 content_size: px(200.),
             });
@@ -6917,7 +7468,7 @@ mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(handle.max_offset(), point(px(300.), px(300.)));
             assert_eq!(handle.offset(), expected.map(px));
             assert_eq!(cx.debug_bounds("content").unwrap().origin, expected.map(px));

@@ -898,10 +898,6 @@ impl<'a> PlacedLine<'a> {
         self.origin.y + self.line_height * ix
     }
 
-    pub(super) fn last_row_y(self) -> Pixels {
-        self.row_y(self.boundaries.len())
-    }
-
     pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
         VisualRow::rows(self.layout, self.boundaries)
             .enumerate()
@@ -1013,6 +1009,22 @@ fn keep_held_layouts<V>(
     cache.extend(unused.drain());
 }
 
+fn recycle_layout_buffers<V>(
+    unused: &mut FxHashMap<Arc<CacheKey>, V>,
+    uses: &mut Vec<Arc<CacheKey>>,
+    live: &FxHashMap<Arc<CacheKey>, V>,
+    latest_uses: &[Arc<CacheKey>],
+) {
+    let recent = uses.len().max(latest_uses.len());
+    uses.clear();
+    if unused.capacity() > 1024.max(live.len().max(recent).saturating_mul(4)) {
+        unused.shrink_to(live.len());
+    }
+    if uses.capacity() > 1024.max(recent.saturating_mul(4)) {
+        uses.shrink_to(recent);
+    }
+}
+
 pub(super) struct LineLayoutCache {
     state: RefCell<LineLayoutCacheState>,
     wrap_scratch: RefCell<WrapScratch>,
@@ -1090,100 +1102,6 @@ pub(crate) struct LineLayoutIndex {
     font_generation: usize,
     lines_index: usize,
     wrapped_lines_index: usize,
-}
-
-impl LineLayoutIndex {
-    pub(crate) fn matches_range_len(
-        old_range: &Range<Self>,
-        new_start: &Self,
-        new_end: &Self,
-    ) -> bool {
-        fn field_matches(
-            old_start: usize,
-            old_end: usize,
-            new_start: usize,
-            new_end: usize,
-        ) -> bool {
-            old_start <= old_end
-                && new_start <= new_end
-                && (new_end - new_start) == (old_end - old_start)
-        }
-
-        field_matches(
-            old_range.start.lines_index,
-            old_range.end.lines_index,
-            new_start.lines_index,
-            new_end.lines_index,
-        ) && field_matches(
-            old_range.start.wrapped_lines_index,
-            old_range.end.wrapped_lines_index,
-            new_start.wrapped_lines_index,
-            new_end.wrapped_lines_index,
-        ) && old_range.start.font_generation == old_range.end.font_generation
-            && new_start.font_generation == new_end.font_generation
-            && old_range.start.font_generation == new_start.font_generation
-    }
-
-    pub(crate) fn relocate_range(
-        inner: &Range<Self>,
-        old_outer: &Range<Self>,
-        new_outer_start: &Self,
-    ) -> Option<Range<Self>> {
-        fn relocate_field(
-            inner_start: usize,
-            inner_end: usize,
-            old_start: usize,
-            old_end: usize,
-            new_start: usize,
-        ) -> Option<(usize, usize)> {
-            if old_start <= inner_start && inner_start <= inner_end && inner_end <= old_end {
-                let relocated_start = new_start.checked_add(inner_start - old_start)?;
-                let relocated_end = new_start.checked_add(inner_end - old_start)?;
-                Some((relocated_start, relocated_end))
-            } else {
-                None
-            }
-        }
-
-        let (lines_start, lines_end) = relocate_field(
-            inner.start.lines_index,
-            inner.end.lines_index,
-            old_outer.start.lines_index,
-            old_outer.end.lines_index,
-            new_outer_start.lines_index,
-        )?;
-        let (wrapped_start, wrapped_end) = relocate_field(
-            inner.start.wrapped_lines_index,
-            inner.end.wrapped_lines_index,
-            old_outer.start.wrapped_lines_index,
-            old_outer.end.wrapped_lines_index,
-            new_outer_start.wrapped_lines_index,
-        )?;
-        let font_generation = new_outer_start.font_generation;
-        if [
-            inner.start.font_generation,
-            inner.end.font_generation,
-            old_outer.start.font_generation,
-            old_outer.end.font_generation,
-        ]
-        .into_iter()
-        .any(|generation| generation != font_generation)
-        {
-            return None;
-        }
-
-        Some(
-            Self {
-                font_generation,
-                lines_index: lines_start,
-                wrapped_lines_index: wrapped_start,
-            }..Self {
-                font_generation,
-                lines_index: lines_end,
-                wrapped_lines_index: wrapped_end,
-            },
-        )
-    }
 }
 
 impl LineLayoutCache {
@@ -1279,8 +1197,18 @@ impl LineLayoutCache {
             &mut current_frame.lines,
             |line| Arc::strong_count(&line.layout) > 1,
         );
-        current_frame.used_lines.clear();
-        current_frame.used_wrapped_lines.clear();
+        recycle_layout_buffers(
+            &mut current_frame.lines,
+            &mut current_frame.used_lines,
+            &previous_frame.lines,
+            &previous_frame.used_lines,
+        );
+        recycle_layout_buffers(
+            &mut current_frame.wrapped_lines,
+            &mut current_frame.used_wrapped_lines,
+            &previous_frame.wrapped_lines,
+            &previous_frame.used_wrapped_lines,
+        );
     }
 
     #[cfg(test)]
@@ -1591,6 +1519,41 @@ mod tests {
     use super::*;
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
     use proptest::prelude::*;
+
+    #[test]
+    fn layout_buffers_shrink_to_recent_demand_after_a_spike() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [TextRun {
+            len: 4,
+            ..Default::default()
+        }];
+        for count in [8192, 128, 128, 128] {
+            for index in 0..count {
+                let text = format!("{index:04}");
+                system.layout_line(&text, px(14.), &runs, None);
+                system
+                    .shape_text(text.into(), px(14.), &runs, Some(px(24.)), None)
+                    .unwrap();
+            }
+            system.finish_frame();
+        }
+        let state = system.line_layout_cache.state.borrow();
+        for frame in [&state.current_frame, &state.previous_frame] {
+            let capacities = [
+                frame.lines.capacity(),
+                frame.wrapped_lines.capacity(),
+                frame.used_lines.capacity(),
+                frame.used_wrapped_lines.capacity(),
+            ];
+            assert!(
+                capacities
+                    .iter()
+                    .all(|capacity| (128..=1024).contains(capacity)),
+                "{capacities:?}"
+            );
+        }
+    }
 
     #[test]
     fn shape_line_shares_its_text_with_the_layout_cache() {

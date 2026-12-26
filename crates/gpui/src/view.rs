@@ -667,7 +667,7 @@ mod tests {
         let parent = cx.new(|_| NestedParent {
             child: child.clone(),
         });
-        let (root, vcx) = cx.add_window_view(|_, _| NestedRoot {
+        let (root, mut vcx) = cx.add_window_view(|_, _| NestedRoot {
             extra_overlay_quads: 0,
             top_spacer: px(0.0),
             parent: parent.clone(),
@@ -682,12 +682,12 @@ mod tests {
             r.extra_overlay_quads = 2;
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_render_count.get(), 1);
 
         // Frame 3: parent misses cache (dirty), child is clean and must HIT via relocated indices.
         vcx.update_entity(&parent, |_, cx| cx.notify());
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_render_count.get(), 1);
 
         // Verify child's click hitbox and mouse listener work after relocation.
@@ -697,6 +697,7 @@ mod tests {
             crate::Modifiers::default(),
         );
         assert_eq!(click_count.get(), 1);
+        vcx.run_until_parked_with_frame();
         let renders_after_click1 = child_render_count.get();
 
         // Frame 4: shifting parent's origin by +20px (pure translation, same size)
@@ -705,7 +706,7 @@ mod tests {
             r.top_spacer = px(20.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_render_count.get(), renders_after_click1);
 
         // Verify child's click target moved to its new position (y = 20..50, x = 0..50).
@@ -714,15 +715,16 @@ mod tests {
             crate::Modifiers::default(),
         );
         assert_eq!(click_count.get(), 2);
+        vcx.run_until_parked_with_frame();
         let renders_after_click2 = child_render_count.get();
 
         // Frame 5: marking child itself dirty must miss even after parent hits.
         vcx.update_entity(&root, |_, cx| cx.notify());
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_render_count.get(), renders_after_click2);
 
         vcx.update_entity(&child, |_, cx| cx.notify());
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_render_count.get(), renders_after_click2 + 1);
     }
 
@@ -787,7 +789,7 @@ mod tests {
         let leaf = cx.new(|_| LeafView {
             renders: child_renders.clone(),
         });
-        let (host, vcx) = cx.add_window_view(|_, _| Host {
+        let (host, mut vcx) = cx.add_window_view(|_, _| Host {
             leaf: leaf.clone(),
             offset_x: px(0.0),
             offset_y: px(0.0),
@@ -803,7 +805,7 @@ mod tests {
             h.offset_y = px(25.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_renders.get(), 1);
         assert_eq!(last_reuse_delta.get(), crate::point(px(15.0), px(25.0)));
 
@@ -812,7 +814,7 @@ mod tests {
             h.clip_height = px(60.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_renders.get(), 1);
 
         // Expanding content_mask (60 -> 150) reveals previously clipped region -> MUST MISS!
@@ -820,7 +822,7 @@ mod tests {
             h.clip_height = px(150.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_renders.get(), 2);
 
         // Changing size (width 100 -> 120) -> MUST MISS!
@@ -828,7 +830,7 @@ mod tests {
             h.width = px(120.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(child_renders.get(), 3);
     }
 
@@ -878,8 +880,7 @@ mod tests {
                                 ),
                             };
                             window
-                                .next_frame
-                                .scene
+                                .rendered_frame
                                 .insert_primitive(crate::MonochromeSprite {
                                     order: 0,
                                     animation: crate::SpriteAnimationId::NONE,
@@ -976,7 +977,7 @@ mod tests {
         });
         let events_clone = cache_events.clone();
         // Start at opacity 0.0 (worst case: first paint at completely transparent!).
-        let (host, vcx) = cx.add_window_view(|window, _| {
+        let (host, mut vcx) = cx.add_window_view(|window, _| {
             window.set_view_cache_observer(Some(Box::new(move |id, reason| {
                 events_clone.borrow_mut().push((id, reason));
             })));
@@ -1041,7 +1042,7 @@ mod tests {
             };
 
         // Frame 1 (opacity 0.0): all primitives emitted with 0.0 alpha.
-        let (bg0, border0, shadow0, inner0, sprite0, underline0) = inspect_alphas(vcx);
+        let (bg0, border0, shadow0, inner0, sprite0, underline0) = inspect_alphas(&mut vcx);
         assert_eq!(bg0, 0.0);
         assert_eq!(border0, 0.0);
         assert_eq!(shadow0, 0.0);
@@ -1056,7 +1057,7 @@ mod tests {
             h.offset_x = px(16.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(outer_cached_renders.get(), 1);
         assert_eq!(inner_cached_renders.get(), 1);
         assert!(
@@ -1067,7 +1068,7 @@ mod tests {
             "expected zero cache misses on 0.0 -> 1.0, got {:?}",
             cache_events.borrow()
         );
-        let (bg1, border1, shadow1, inner1, sprite1, underline1) = inspect_alphas(vcx);
+        let (bg1, border1, shadow1, inner1, sprite1, underline1) = inspect_alphas(&mut vcx);
         assert!((bg1 - 1.0).abs() < 1e-5, "bg1={bg1}");
         assert!((border1 - 1.0).abs() < 1e-5, "border1={border1}");
         assert!((shadow1 - 0.8).abs() < 1e-5, "shadow1={shadow1}");
@@ -1082,7 +1083,7 @@ mod tests {
             h.offset_x = px(8.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(outer_cached_renders.get(), 1);
         assert_eq!(inner_cached_renders.get(), 1);
         assert!(
@@ -1093,7 +1094,7 @@ mod tests {
             "expected zero cache misses on 1.0 -> 0.4, got {:?}",
             cache_events.borrow()
         );
-        let (bg2, border2, shadow2, inner2, sprite2, underline2) = inspect_alphas(vcx);
+        let (bg2, border2, shadow2, inner2, sprite2, underline2) = inspect_alphas(&mut vcx);
         assert!((bg2 - 0.4).abs() < 1e-5, "bg2={bg2}");
         assert!((border2 - 0.4).abs() < 1e-5, "border2={border2}");
         assert!((shadow2 - 0.32).abs() < 1e-5, "shadow2={shadow2}");
@@ -1108,7 +1109,7 @@ mod tests {
             h.offset_x = px(-16.0);
             cx.notify();
         });
-        vcx.run_until_parked();
+        vcx.run_until_parked_with_frame();
         assert_eq!(outer_cached_renders.get(), 1);
         assert_eq!(inner_cached_renders.get(), 1);
         assert!(
@@ -1119,7 +1120,7 @@ mod tests {
             "expected zero cache misses on 0.4 -> 0.0, got {:?}",
             cache_events.borrow()
         );
-        let (bg3, border3, shadow3, inner3, sprite3, underline3) = inspect_alphas(vcx);
+        let (bg3, border3, shadow3, inner3, sprite3, underline3) = inspect_alphas(&mut vcx);
         assert_eq!(bg3, 0.0);
         assert_eq!(border3, 0.0);
         assert_eq!(shadow3, 0.0);
