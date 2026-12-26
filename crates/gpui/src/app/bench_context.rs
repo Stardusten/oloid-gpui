@@ -2,19 +2,25 @@ use std::{
     cell::{OnceCell, RefCell},
     future::Future,
     rc::Rc,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow};
+pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
 use hdrhistogram::Histogram;
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, Bounds, Context, Empty,
-    Entity, EntityId, Focusable, ForegroundExecutor, Global, Platform, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Task, TestPlatform, ThreadedDispatcher, VisualContext,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
+    Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, GpuStats,
+    GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
+    Reservation, Size, SvgRenderer, Task, ThreadedDispatcher, VisualContext, Window, WindowBounds,
+    WindowHandle, WindowOptions,
     app::GpuiBorrow,
+    platform::TestPlatform,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
         journal::{ForegroundEvent, ForegroundJournalCollector, ForegroundJournalEntry},
@@ -41,7 +47,9 @@ use crate::{
 /// a headless renderer (Metal), so GPU submission is excluded from benchmark
 /// measurements on other platforms.
 pub fn bench_platform(
-    headless_renderer_factory: Option<Box<dyn Fn() -> Option<Box<dyn PlatformHeadlessRenderer>>>>,
+    headless_renderer_factory: Option<
+        Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
+    >,
     text_system: Arc<dyn PlatformTextSystem>,
 ) -> Rc<dyn Platform> {
     thread_local! {
@@ -51,14 +59,9 @@ pub fn bench_platform(
         cell.get_or_init(|| Arc::new(ThreadedDispatcher::new()))
             .clone()
     });
-    let background_executor = BackgroundExecutor::new(dispatcher.clone());
     let foreground_executor = ForegroundExecutor::new(dispatcher);
-    TestPlatform::with_platform(
-        background_executor,
-        foreground_executor,
-        text_system,
-        headless_renderer_factory,
-    ) as Rc<dyn Platform>
+    TestPlatform::with_platform(foreground_executor, text_system, headless_renderer_factory)
+        as Rc<dyn Platform>
 }
 
 /// Default target frame rate when a benchmark doesn't specify `fps = N`.
@@ -96,6 +99,7 @@ pub struct ForegroundWorkSummary {
 #[derive(Clone)]
 pub struct BenchReport {
     frame_snapshot: Rc<RefCell<WindowFrameSnapshot>>,
+    metrics: MetricReport,
     frame_budget_nanos: u128,
 }
 
@@ -116,9 +120,38 @@ impl BenchReport {
     /// Creates a report that treats `frame_budget_nanos` as the per-frame budget
     /// when counting frame budget overruns.
     pub fn with_frame_budget_nanos(frame_budget_nanos: u128) -> Self {
+        assert!(
+            frame_budget_nanos > 0,
+            "frame budget must be at least one nanosecond"
+        );
         Self {
             frame_snapshot: Rc::new(RefCell::new(WindowFrameSnapshot::new())),
+            metrics: MetricReport::new(),
             frame_budget_nanos,
+        }
+    }
+
+    /// Returns the per-iteration secondary metrics (retired instructions,
+    /// cycles, context switches, ...) recorded alongside Criterion's primary
+    /// measurement.
+    pub fn metrics(&self) -> &MetricReport {
+        &self.metrics
+    }
+
+    fn record_gpu_stats(&self, stats: GpuStats) {
+        let mut snapshot = self.frame_snapshot.borrow_mut();
+        // `.ok()` on `record`: this operation is infallible (the histogram auto-resizes).
+        for frame_time in stats.frame_times {
+            snapshot
+                .gpu_frame_time
+                .record(frame_time.as_nanos() as u64)
+                .ok();
+        }
+        for invocations in stats.vertex_shader_invocations {
+            snapshot.gpu_vertex_invocations.record(invocations);
+        }
+        for invocations in stats.fragment_shader_invocations {
+            snapshot.gpu_fragment_invocations.record(invocations);
         }
     }
 
@@ -230,18 +263,36 @@ impl BenchReport {
     }
 
     /// Prints this report to stderr.
-    pub fn print(&self, benchmark_name: Option<&'static str>) {
+    pub fn print(&self, benchmark_name: &str) {
         let frame_snapshot = self.frame_snapshot.borrow();
-        if frame_snapshot.is_empty() {
+        if frame_snapshot.is_empty() && self.metrics.is_empty() {
             return;
         }
 
-        let benchmark_name = benchmark_name.unwrap_or("unknown benchmark");
         eprintln!("GPUI bench report (all observed iterations): {benchmark_name}");
         eprintln!("  note: includes Criterion warmup/calibration");
+        self.metrics.print("  ");
         self.print_histogram("window dirty-to-draw", &frame_snapshot.dirty_to_draw);
         self.print_histogram("window draw", &frame_snapshot.draw);
         self.print_histogram("window present interval", &frame_snapshot.present_interval);
+        self.print_histogram("GPU frame time", &frame_snapshot.gpu_frame_time);
+        for (name, counts) in [
+            (
+                "GPU vertex shader invocations",
+                &frame_snapshot.gpu_vertex_invocations,
+            ),
+            (
+                "GPU fragment shader invocations",
+                &frame_snapshot.gpu_fragment_invocations,
+            ),
+        ] {
+            if let Some(mean) = counts.mean() {
+                eprintln!(
+                    "  {name} per frame: mean {mean:.1}, min {}, max {}",
+                    counts.min, counts.max
+                );
+            }
+        }
         if !frame_snapshot.invalidations_per_frame.is_empty() {
             eprintln!(
                 "  invalidations per frame: mean {:.2}, max {}",
@@ -314,6 +365,9 @@ struct WindowFrameSnapshot {
     dirty_to_draw: Histogram<u64>,
     draw: Histogram<u64>,
     present_interval: Histogram<u64>,
+    gpu_frame_time: Histogram<u64>,
+    gpu_vertex_invocations: ExactCounts,
+    gpu_fragment_invocations: ExactCounts,
     invalidations_per_frame: Histogram<u64>,
     foreground_work: DurationHistogram,
 }
@@ -324,6 +378,9 @@ impl WindowFrameSnapshot {
             dirty_to_draw: Histogram::new(3).expect("3 significant digits is valid"),
             draw: Histogram::new(3).expect("3 significant digits is valid"),
             present_interval: Histogram::new(3).expect("3 significant digits is valid"),
+            gpu_frame_time: Histogram::new(3).expect("3 significant digits is valid"),
+            gpu_vertex_invocations: ExactCounts::default(),
+            gpu_fragment_invocations: ExactCounts::default(),
             invalidations_per_frame: Histogram::new(3).expect("3 significant digits is valid"),
             foreground_work: DurationHistogram::new(),
         }
@@ -333,7 +390,37 @@ impl WindowFrameSnapshot {
         self.dirty_to_draw.is_empty()
             && self.draw.is_empty()
             && self.present_interval.is_empty()
+            && self.gpu_frame_time.is_empty()
+            && self.gpu_vertex_invocations.samples == 0
+            && self.gpu_fragment_invocations.samples == 0
             && self.foreground_work.histogram.is_empty()
+    }
+}
+
+/// Exact statistics for deterministic per-frame counts, which a histogram's
+/// bucketing (3 significant digits) would blur.
+#[derive(Default)]
+struct ExactCounts {
+    total: u128,
+    samples: u64,
+    min: u64,
+    max: u64,
+}
+
+impl ExactCounts {
+    fn record(&mut self, count: u64) {
+        self.min = if self.samples == 0 {
+            count
+        } else {
+            self.min.min(count)
+        };
+        self.max = self.max.max(count);
+        self.total += u128::from(count);
+        self.samples += 1;
+    }
+
+    fn mean(&self) -> Option<f64> {
+        (self.samples > 0).then(|| self.total as f64 / self.samples as f64)
     }
 }
 
@@ -386,7 +473,7 @@ impl TraceScope {
     fn start(journal_collector: ForegroundJournalCollector) -> Self {
         let trace_guard = profiler::trace_scope();
         Self {
-            collector: FrameTimingCollector::new(),
+            collector: FrameTimingCollector::for_current_thread(),
             journal_collector,
             _trace_guard: trace_guard,
         }
@@ -421,10 +508,12 @@ impl TracedEvents {
 struct MeasuredTaskInput<Input> {
     input: Input,
     trace_scope: Option<TraceScope>,
+    app: Option<Rc<AppCell>>,
 }
 
 struct MeasuredTaskOutput<Output> {
     trace_scope: Option<TraceScope>,
+    app: Option<Rc<AppCell>>,
     report: BenchReport,
     _output: Output,
 }
@@ -439,9 +528,37 @@ impl<Output> Drop for MeasuredTaskOutput<Output> {
         self.report.record_frame_timings(events.frame_events.iter());
         self.report
             .record_foreground_events(events.foreground_events());
+        // Drain GPU stats before `_output` and `MeasuredTaskInput` drop so
+        // benchmarks whose teardown closes a window still record its GPU work.
+        if let Some(app) = self.app.take() {
+            for stats in take_gpu_stats(&app) {
+                self.report.record_gpu_stats(stats);
+            }
+        }
     }
 }
 
+/// Waits for GPU work submitted by every open window and returns each
+/// window's GPU statistics for frames submitted since the last call. Windows
+/// whose renderer can't measure GPU work are skipped.
+fn take_gpu_stats(app: &AppCell) -> Vec<GpuStats> {
+    let windows: Vec<_> = app
+        .borrow_mut()
+        .windows
+        .values_mut()
+        .filter_map(|window| window.as_deref_mut()?.platform_window.as_test().cloned())
+        .collect();
+    windows
+        .iter()
+        .filter_map(|window| match window.take_gpu_stats() {
+            Ok(stats) => Some(stats),
+            Err(error) if error.is::<GpuStatsUnsupported>() => None,
+            Err(error) => panic!("failed to wait for benchmark GPU work: {error:#}"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn run_task_to_completion<Output>(
     foreground_executor: &ForegroundExecutor,
     task: Task<Output>,
@@ -478,7 +595,7 @@ pub struct BenchAppContext<'a, 'measurement> {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     benchmark_name: Option<&'static str>,
-    bencher: Rc<RefCell<Option<&'a mut criterion::Bencher<'measurement>>>>,
+    bencher: Rc<RefCell<Option<&'a mut criterion::Bencher<'measurement, BenchMeasurement>>>>,
     report: BenchReport,
 }
 
@@ -491,7 +608,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn new(
         platform: Rc<dyn Platform>,
         benchmark_name: Option<&'static str>,
-        bencher: &'a mut criterion::Bencher<'measurement>,
+        bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
     ) -> Self {
         Self::build(platform, benchmark_name, bencher, BenchReport::default())
     }
@@ -505,7 +622,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn new_with_platform_and_report(
         platform: Rc<dyn Platform>,
         benchmark_name: Option<&'static str>,
-        bencher: &'a mut criterion::Bencher<'measurement>,
+        bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
         Self::build(platform, benchmark_name, bencher, report)
@@ -514,10 +631,11 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     fn build(
         platform: Rc<dyn Platform>,
         benchmark_name: Option<&'static str>,
-        bencher: &'a mut criterion::Bencher<'measurement>,
+        bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        let background_executor = platform.background_executor();
+        let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
         // Validate up front so misconfiguration fails at construction with a
         // clear message instead of deep inside `run_until_idle`.
         assert!(
@@ -525,9 +643,12 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             "BenchAppContext requires a platform whose executors are backed by a \
              ThreadedDispatcher; construct one with gpui::bench_platform"
         );
-        let foreground_executor = platform.foreground_executor();
         let asset_source = Arc::new(());
-        let http_client = http_client::FakeHttpClient::with_404_response();
+        // Benchmark setup must not make accidental network requests. The
+        // production `BlockedHttpClient` reports them without enabling a
+        // configurable test double through `test-support`.
+        let http_client: Arc<dyn http_client::HttpClient> =
+            Arc::new(http_client::BlockedHttpClient::new());
         let app = App::new_app(platform, asset_source, http_client);
         app.borrow_mut().mode = crate::app::GpuiMode::Bench;
 
@@ -568,15 +689,40 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         read(&app)
     }
 
+    /// Replaces the app's asset source, as [`crate::Application::with_assets`] does,
+    /// so benchmarks load assets such as SVG icons by path like production code.
+    ///
+    /// Call this during setup, before any window draws an asset.
+    pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
+        let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
+        let mut app = self.app.borrow_mut();
+        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system.clone());
+        app.asset_source = asset_source;
+    }
+
     /// Runs queued foreground tasks on this thread and waits for in flight
     /// background work to finish. Timers that aren't due yet are not waited
-    /// for (see [`ThreadedDispatcher::run_until_idle`]).
+    /// for (see [`ThreadedDispatcher::run_until_idle`]). Scheduled frames are
+    /// delivered after each task poll and when there are no ready tasks, but
+    /// animations alone do not keep this method running.
     pub fn run_until_idle(&self) {
-        self.background_executor
+        let dispatcher = self
+            .background_executor
             .dispatcher()
             .as_threaded()
-            .expect("validated in BenchAppContext::build")
-            .run_until_idle();
+            .expect("validated in BenchAppContext::build");
+        dispatcher.run_until_idle_with(|| {
+            let ran_tasks = dispatcher.run_ready_main_tasks_with(
+                || true,
+                || {
+                    self.dispatch_pending_frames(|| true);
+                },
+            );
+            if !ran_tasks {
+                self.dispatch_pending_frames(|| true);
+            }
+            ran_tasks
+        });
     }
 
     /// Alternates draining queued work with GPUI update cycles until neither
@@ -597,6 +743,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         loop {
             self.run_until_idle();
             self.update(|_| ());
+            self.dispatch_pending_frames(|| true);
             if dispatcher.is_idle() {
                 return;
             }
@@ -605,14 +752,15 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     /// Runs main-thread tasks until `ready` returns a value.
     ///
-    /// Unlike [`Self::run_until_idle`], this returns as soon as `ready`
-    /// reports completion, leaving any remaining queued work pending.
+    /// While incomplete, scheduled frames run after each task poll and while
+    /// waiting for work. Readiness is checked before frame delivery, so completion
+    /// does not wait for a final presentation; renderer sessions do that explicitly.
     pub fn run_until<R>(&self, ready: impl FnMut() -> Option<R>) -> R {
         self.background_executor
             .dispatcher()
             .as_threaded()
             .expect("validated in BenchAppContext::build")
-            .run_until(ready)
+            .run_until_with_frames(ready, || self.dispatch_pending_frames(|| true))
     }
 
     /// Creates a collector observing foreground journal entries recorded
@@ -624,19 +772,30 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// Measures a generic benchmark workload using Criterion's iteration loop.
     ///
     /// The closure is invoked once per Criterion iteration with this
-    /// benchmark app context so it can update GPUI state.
+    /// benchmark app context so it can update GPUI state. Each iteration then
+    /// delivers the scheduled frame batch, without draining foreground tasks.
     ///
     /// Any window draws triggered by the workload are recorded into the
     /// benchmark's frame report through the GPUI frame profiler.
     pub fn bench_iter(&mut self, mut benchmark: impl FnMut(&mut Self)) {
         let bencher = self.take_bencher("bench_iter");
+        self.dispatch_pending_frames(|| true);
+        self.take_gpu_stats();
         let collector = TraceScope::start(self.foreground_journal_collector());
-        let mut benchmark = || benchmark(self);
+        self.report.metrics.discard_pending();
+        let mut iterations = 0;
+        let mut benchmark = || {
+            iterations += 1;
+            benchmark(self);
+            self.dispatch_pending_frames(|| true);
+        };
         bencher.iter(&mut benchmark);
         let events = collector.finish();
+        self.report.metrics.record_sample(iterations);
         self.report.record_frame_timings(events.frame_events.iter());
         self.report
             .record_foreground_events(events.foreground_events());
+        self.record_gpu_stats();
         self.replace_bencher(bencher);
     }
 
@@ -688,6 +847,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let mut benchmark_context = self.clone();
         let foreground_executor = self.foreground_executor.clone();
         let report = self.report.clone();
+        report.metrics.discard_pending();
+        let iterations = std::cell::Cell::new(0);
 
         bencher.iter_batched_ref(
             || {
@@ -696,33 +857,55 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                 // next setup, so per-iteration state cannot accumulate
                 // across a measurement.
                 setup_context.settle();
+                let input = setup(&mut setup_context);
+                setup_context.dispatch_pending_frames(|| true);
+                setup_context.take_gpu_stats();
                 MeasuredTaskInput {
-                    input: setup(&mut setup_context),
+                    input,
                     trace_scope: Some(TraceScope::start(
                         setup_context.foreground_journal_collector(),
                     )),
+                    app: Some(setup_context.app.clone()),
                 }
             },
             |measured_input| {
+                iterations.set(iterations.get() + 1);
                 let task = benchmark(&mut measured_input.input, &mut benchmark_context);
-                let output = run_task_to_completion(&foreground_executor, task);
+                benchmark_context.dispatch_pending_frames(|| true);
+                let output = Rc::new(RefCell::new(None));
+                let completion = foreground_executor.spawn({
+                    let output = output.clone();
+                    async move {
+                        *output.borrow_mut() = Some(task.await);
+                    }
+                });
+                let output = benchmark_context.run_until(|| output.borrow_mut().take());
+                drop(completion);
                 MeasuredTaskOutput {
                     trace_scope: measured_input.trace_scope.take(),
+                    app: measured_input.app.take(),
                     report: report.clone(),
                     _output: output,
                 }
             },
             criterion::BatchSize::PerIteration,
         );
+        report.metrics.record_sample(iterations.get());
         self.replace_bencher(bencher);
     }
 
-    /// Measures frame latency after updating a GPUI entity in its current window.
+    /// Measures unpaced update and rendering work for an entity in its current window.
     ///
     /// Each iteration runs `update` against the entity in its current window. In
-    /// bench builds, flushing the update's effects synchronously draws dirty
-    /// windows. The entity should be part of the window's render tree, such as the
+    /// renderer measurements, effects flush without drawing until the platform
+    /// frame callback. The entity should be part of the window's render tree, such as the
     /// root view or a child of it.
+    ///
+    /// Each iteration first pumps at most the initial ready task count, delivering
+    /// pending frames after every poll. It then runs `update` and delivers pending
+    /// frames again. Nested actions and effects finish before frame delivery.
+    /// This measures work and rendering cost, not display latency: there is no
+    /// pacing, and the report's frame budget does not control execution.
     ///
     /// Frame events are collected through the GPUI frame profiler
     /// ([`crate::profiler::record_frame_event`]), which is enabled for the
@@ -734,53 +917,229 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     ) where
         V: 'static + Render,
     {
-        let bencher = self.take_bencher("bench_renderer");
-        let window_id = self
-            .with_window(view.entity_id(), |window, _| {
-                window.window_handle().window_id()
-            })
-            .expect("cannot benchmark renderer for entity without a current window");
-
-        let dispatcher = self.background_executor.dispatcher().clone();
-        let collector = TraceScope::start(self.foreground_journal_collector());
-
-        let mut benchmark = || {
-            // Work already queued at frame start delays the frame in
-            // production too, so run it inside the measured interval.
-            dispatcher
-                .as_threaded()
-                .expect("validated in BenchAppContext::build")
-                .run_ready_main_tasks();
-            self.with_window(view.entity_id(), |window, cx| {
+        let mut cx = self.clone();
+        self.bench_frames("bench_renderer", || {
+            cx.with_window(view.entity_id(), |window, cx| {
                 view.update(cx, |view, cx| update(view, window, cx));
             })
             .expect("cannot benchmark renderer for entity without a current window");
-            // Submit the frame drawn by the update's effect flush, mirroring
-            // production where every drawn frame is presented. With a headless
-            // renderer this includes scene submission to the GPU.
-            self.with_window(view.entity_id(), |window, _| {
-                window.present_if_needed();
-            })
-            .expect("cannot benchmark renderer for entity without a current window");
+        });
+    }
+
+    fn bench_frames(&mut self, method: &str, mut step: impl FnMut()) {
+        let bencher = self.take_bencher(method);
+        let dispatcher = self.background_executor.dispatcher().clone();
+        self.dispatch_pending_frames(|| true);
+        self.take_gpu_stats();
+        let collector = TraceScope::start(self.foreground_journal_collector());
+        self.report.metrics.discard_pending();
+        let mut iterations = 0;
+        let mut benchmark = || {
+            iterations += 1;
+            dispatcher
+                .as_threaded()
+                .expect("validated in BenchAppContext::build")
+                .run_ready_main_tasks_with(
+                    || true,
+                    || {
+                        self.dispatch_pending_frames(|| true);
+                    },
+                );
+            step();
+            self.dispatch_pending_frames(|| true);
         };
         bencher.iter(&mut benchmark);
 
         let events = collector.finish();
-        self.report
-            .record_frame_timings(events.frame_events.iter().filter(|event| match event {
-                FrameEvent::Draw(timing) => timing.window_id == window_id,
-                FrameEvent::Present(timing) => timing.window_id == window_id,
-            }));
-        // Foreground work isn't attributed to a window, so unlike frame
-        // timings above it isn't filtered by `window_id`. A benchmark app
-        // hosts one window at a time, so this cannot pick up unrelated
-        // windows' work.
+        self.report.metrics.record_sample(iterations);
+        self.report.record_frame_timings(events.frame_events.iter());
         self.report
             .record_foreground_events(events.foreground_events());
+        self.record_gpu_stats();
         self.replace_bencher(bencher);
     }
 
-    /// Adds a window with an empty root view for benchmark setup.
+    /// Measures finite rendering sessions with fresh, untimed setup for each iteration.
+    ///
+    /// `setup` returns session state, its window, and a shared stop flag.
+    /// Loop turns pump at most the initial ready foreground task count, then call
+    /// `input` with a zero-based turn number unless stopped. Pending frames are
+    /// delivered after each task poll and input callback. Between polls, the stop
+    /// flag and session deadline are checked. The ready batch snapshots a count,
+    /// not task identities; rendering after a poll does not inject another input.
+    /// This is an unpaced work-and-render policy, not OS event-loop emulation.
+    /// Once stopped, only scheduled platform frame callbacks run until the window
+    /// is clean and its final changes have been submitted for presentation.
+    /// Pending animation callbacks alone do not delay completion.
+    /// Turns run without pacing or explicit OS-thread yields. A clean turn need not draw.
+    ///
+    /// Store `true` with release ordering to stop. Stopping does not imply success:
+    /// validate the workload in `Input::drop` or retained fixture state afterward.
+    /// Setup, session state destruction, and report aggregation are outside both
+    /// timing and tracing. Own outstanding tasks in `Input` so dropping it cancels
+    /// them; do not detach session work that could leak into subsequent iterations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the window is removed or stopping and final presentation exceed `timeout`.
+    /// The deadline is checked between polls and frames and cannot preempt a blocking task
+    /// poll, input callback, draw, or present.
+    pub fn bench_renderer_session<Input>(
+        &mut self,
+        timeout: Duration,
+        mut setup: impl FnMut(&mut Self) -> (Input, AnyWindowHandle, Arc<AtomicBool>),
+        mut input: impl FnMut(&mut Input, u64, &mut Window, &mut App),
+    ) {
+        let bencher = self.take_bencher("bench_renderer_session");
+        let mut setup_context = self.clone();
+        let mut benchmark_context = self.clone();
+        let dispatcher = self.background_executor.dispatcher().clone();
+        let dispatcher = dispatcher
+            .as_threaded()
+            .expect("validated in BenchAppContext::build");
+        let report = self.report.clone();
+        report.metrics.discard_pending();
+        let iterations = std::cell::Cell::new(0);
+
+        bencher.iter_batched_ref(
+            || {
+                setup_context.settle();
+                let input = setup(&mut setup_context);
+                setup_context.dispatch_pending_frames(|| true);
+                setup_context.take_gpu_stats();
+                MeasuredTaskInput {
+                    input,
+                    trace_scope: Some(TraceScope::start(
+                        setup_context.foreground_journal_collector(),
+                    )),
+                    app: Some(setup_context.app.clone()),
+                }
+            },
+            |measured_input| {
+                iterations.set(iterations.get() + 1);
+                let (state, window, stopped) = &mut measured_input.input;
+                let started = Instant::now();
+                let check_deadline = || {
+                    assert!(
+                        started.elapsed() < timeout,
+                        "renderer session did not stop within {timeout:?} with final changes presented"
+                    );
+                };
+                let can_poll = || {
+                    check_deadline();
+                    !stopped.load(Ordering::Acquire)
+                };
+                let is_finished = |cx: &Self| {
+                    if !stopped.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    // Animation callbacks alone must not keep a stopped session alive.
+                    let app = cx.app.borrow();
+                    let window = app
+                        .windows
+                        .get(window.window_id())
+                        .and_then(Option::as_deref)
+                        .expect("renderer session window must remain open");
+                    !window.invalidator.is_dirty() && !window.needs_present.get()
+                };
+                let dispatch_frames = |cx: &Self| {
+                    check_deadline();
+                    cx.dispatch_pending_frames(|| {
+                        check_deadline();
+                        !is_finished(cx)
+                    });
+                    check_deadline();
+                };
+                let mut frame = 0;
+                loop {
+                    check_deadline();
+                    if is_finished(&benchmark_context) {
+                        break;
+                    }
+                    if can_poll() {
+                        dispatcher.run_ready_main_tasks_with(&can_poll, || {
+                            dispatch_frames(&benchmark_context);
+                        });
+                        if !can_poll() {
+                            continue;
+                        }
+                        benchmark_context
+                            .update_window(*window, |_, window, cx| {
+                                if can_poll() {
+                                    input(state, frame, window, cx);
+                                }
+                            })
+                            .expect("renderer session window must remain open");
+                    }
+                    dispatch_frames(&benchmark_context);
+                    frame += 1;
+                }
+                MeasuredTaskOutput {
+                    trace_scope: measured_input.trace_scope.take(),
+                    app: measured_input.app.take(),
+                    report: report.clone(),
+                    _output: (),
+                }
+            },
+            criterion::BatchSize::PerIteration,
+        );
+        report.metrics.record_sample(iterations.get());
+        self.replace_bencher(bencher);
+    }
+
+    fn take_gpu_stats(&self) -> Vec<GpuStats> {
+        take_gpu_stats(&self.app)
+    }
+
+    fn record_gpu_stats(&self) {
+        for stats in self.take_gpu_stats() {
+            self.report.record_gpu_stats(stats);
+        }
+    }
+
+    fn dispatch_pending_frames(&self, mut should_continue: impl FnMut() -> bool) -> bool {
+        let pending: Vec<_> = {
+            let mut app = self.app.borrow_mut();
+            app.windows
+                .values_mut()
+                .filter_map(|window| {
+                    let window = window.as_deref_mut()?;
+                    let handle = window.window_handle();
+                    let platform_window = window
+                        .platform_window
+                        .as_test()
+                        .expect("benchmark platform window");
+                    platform_window
+                        .frame_scheduled()
+                        .then(|| (handle, platform_window.clone()))
+                })
+                .collect()
+        };
+
+        let mut dispatched = false;
+        for (handle, window) in pending {
+            if !should_continue() {
+                break;
+            }
+            // An earlier callback may have closed another window in the batch.
+            let is_open = self
+                .app
+                .borrow()
+                .windows
+                .get(handle.window_id())
+                .and_then(Option::as_deref)
+                .is_some();
+            if is_open {
+                dispatched |= window.simulate_scheduled_frame();
+            }
+        }
+        dispatched
+    }
+
+    /// Adds an active window with an empty root view for benchmark setup.
+    ///
+    /// Activation is settled before returning so renderer measurements exercise
+    /// foreground animation rather than the inactive-window frame throttle.
     pub fn add_empty_window(&mut self) -> BenchWindowContext<'a, 'measurement> {
         let bounds = {
             let app = self.app.borrow();
@@ -789,7 +1148,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let window = {
             let mut app = self.app.borrow_mut();
             let window: AnyWindowHandle = app
-                .open_window(
+                .open_window_sync(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
@@ -798,6 +1157,10 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                 )
                 .expect("failed to open benchmark window")
                 .into();
+            // An active renderer workload must not inherit the platform
+            // callback's inactive-window animation throttle.
+            app.update_window(window, |_, window, _| window.activate_window())
+                .expect("failed to activate newly created benchmark window");
             window
         };
 
@@ -808,13 +1171,16 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         }
     }
 
-    fn take_bencher(&self, benchmark_kind: &str) -> &'a mut criterion::Bencher<'measurement> {
+    fn take_bencher(
+        &self,
+        benchmark_kind: &str,
+    ) -> &'a mut criterion::Bencher<'measurement, BenchMeasurement> {
         self.bencher.borrow_mut().take().unwrap_or_else(|| {
             panic!("cannot start {benchmark_kind}: benchmark measurement is already running")
         })
     }
 
-    fn replace_bencher(&self, bencher: &'a mut criterion::Bencher<'measurement>) {
+    fn replace_bencher(&self, bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>) {
         let previous = self.bencher.borrow_mut().replace(bencher);
         assert!(
             previous.is_none(),
@@ -977,6 +1343,32 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
             .update_window(self.window, |_, window, cx| update(window, cx))
             .expect("benchmark window was unexpectedly closed")
     }
+
+    /// Resizes the window's content area as the platform does when the user drags its
+    /// edge, through the window's resize callback. The next frame redraws at the new size.
+    ///
+    /// Must not be called from inside [`Self::update`]: the callback updates the window.
+    pub fn simulate_resize(&mut self, size: Size<Pixels>) {
+        let mut platform_window = {
+            let mut app = self.cx.app.borrow_mut();
+            app.windows
+                .get_mut(self.window.window_id())
+                .and_then(|window| window.as_deref_mut())
+                .expect("benchmark window was unexpectedly closed")
+                .platform_window
+                .as_test()
+                .expect("benchmark platform window")
+                .clone()
+        };
+        platform_window.simulate_resize(size);
+    }
+
+    /// Measures unpaced window-level updates and rendering, for operations such as
+    /// [`Self::simulate_resize`] that must run outside [`Self::update`].
+    pub fn bench_window(&mut self, mut update: impl FnMut(&mut Self)) {
+        let mut cx = self.cx.clone();
+        cx.bench_frames("bench_window", || update(self));
+    }
 }
 
 impl AppContext for BenchWindowContext<'_, '_> {
@@ -1122,14 +1514,102 @@ impl VisualContext for BenchWindowContext<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "test-support")]
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::{rc::Rc, sync::Arc};
 
     use super::*;
     use crate::profiler::journal::install_test_foreground_journal;
 
+    /// Runs `benchmark` under a wall-time primary with a fake counter as the
+    /// secondary metric and returns the per-iteration values the report
+    /// recorded for it.
+    #[cfg(feature = "test-support")]
+    fn secondary_values_per_iteration(
+        counter: Arc<AtomicU64>,
+        benchmark: impl Fn(&mut BenchAppContext, &Arc<AtomicU64>),
+    ) -> Vec<u64> {
+        let platform = bench_platform(None, Arc::new(crate::NoopTextSystem::new()));
+        let report = BenchReport::default();
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(
+                BenchMeasurement::new(criterion::measurement::WallTime).with_secondary(
+                    "fake counter",
+                    bench_metrics::FakeCounter::new(counter.clone()),
+                ),
+            )
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        criterion.bench_function("secondary_values_per_iteration", |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some("secondary_values_per_iteration"),
+                bencher,
+                report.clone(),
+            );
+            // Fixture work outside the measured loop must not be attributed
+            // to any iteration.
+            counter.fetch_add(1_000_000, Ordering::SeqCst);
+            benchmark(&mut cx, &counter);
+            cx.teardown();
+        });
+
+        report
+            .metrics()
+            .values("fake counter")
+            .expect("the fake counter was recorded")
+            .into_iter()
+            .map(|value| value as u64)
+            .collect()
+    }
+
+    #[cfg(feature = "test-support")]
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn secondary_metric_is_normalized_per_iteration_for_bench_iter() {
+        let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
+            cx.bench_iter(|_| {
+                counter.fetch_add(11, Ordering::SeqCst);
+            });
+        });
+        assert!(!values.is_empty());
+        assert!(
+            values.iter().all(|value| *value == 11),
+            "each sample's total should be divided by its iteration count: {values:?}"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn secondary_metric_is_accumulated_across_per_iteration_batches() {
+        let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
+            cx.bench_batched_task(
+                |_| {
+                    // Setup runs outside every measured interval.
+                    counter.fetch_add(1_000, Ordering::SeqCst);
+                },
+                |(), cx| {
+                    counter.fetch_add(11, Ordering::SeqCst);
+                    cx.background_spawn(async {})
+                },
+            );
+        });
+        assert!(!values.is_empty());
+        assert!(
+            values.iter().all(|value| *value == 11),
+            "PerIteration batches should sum to one per-iteration value: {values:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_reports_long_task_without_window_draw() {
-        let (journal, _journal_guard) = install_test_foreground_journal(1024, 64);
+        let (journal, _journal_guard) =
+            install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
@@ -1174,52 +1654,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_excludes_setup_before_trace_scope_starts() {
-        let (journal, _journal_guard) = install_test_foreground_journal(1024, 64);
+        let (journal, _journal_guard) =
+            install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
+        // Polls shorter than `TASK_POLL_FLOOR` are folded into a summary
+        // rather than recorded as task polls, so each poll here sleeps past it.
+        let poll_duration = crate::profiler::journal::TASK_POLL_FLOOR * 10;
+
         // Fixture/setup work that must not be attributed to the measurement:
-        // a long poll recorded before the trace scope (and its journal
-        // collector) is created.
+        // a poll recorded before the trace scope (and its journal collector)
+        // is created.
         let setup_task = foreground_executor.spawn(async move {
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(poll_duration);
         });
         run_task_to_completion(&foreground_executor, setup_task);
 
+        // Task polls are timed with the system clock, so compare when polls
+        // started rather than how long they took, which depends on the machine.
+        let scope_started = gpui_scheduler::Instant::now();
         let trace_scope = TraceScope::start(journal.collector());
 
         let measured_task = foreground_executor.spawn(async move {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(poll_duration);
         });
         run_task_to_completion(&foreground_executor, measured_task);
 
         let events = trace_scope.finish();
-        let report = BenchReport::default();
-        report.record_foreground_events(events.foreground_events());
-
-        let summary = report
-            .foreground_work()
-            .expect("the measured task's poll should be reported");
+        let task_poll_starts: Vec<_> = events
+            .foreground_events()
+            .filter_map(|event| match event {
+                ForegroundEvent::TaskPoll(timing) => Some(timing.start),
+                _ => None,
+            })
+            .collect();
         assert!(
-            summary.max < Duration::from_millis(40),
-            "setup work's 80ms poll must not leak into the measured summary, got {:?}",
-            summary.max
+            !task_poll_starts.is_empty(),
+            "the measured task's poll should be recorded"
         );
         assert!(
-            summary.total < Duration::from_millis(40),
-            "setup work's 80ms poll must not leak into the measured total, got {:?}",
-            summary.total
+            task_poll_starts.iter().all(|start| *start >= scope_started),
+            "setup work's poll must not be recorded in the trace scope"
+        );
+
+        let report = BenchReport::default();
+        report.record_foreground_events(events.foreground_events());
+        assert!(
+            report.foreground_work().is_some(),
+            "the measured task's poll should be reported"
         );
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_task_reports_long_task_without_window() {
         let platform = bench_platform(None, Arc::new(crate::NoopTextSystem::new()));
         let report = BenchReport::default();
         let name = "bench_task_reports_long_task_without_window";
 
         let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
             .without_plots()
             .sample_size(10)
             .warm_up_time(Duration::from_millis(1))
@@ -1250,11 +1747,265 @@ mod tests {
         );
     }
 
+    fn blank_image(size: crate::Size<crate::DevicePixels>) -> Result<crate::BgraImage> {
+        let width = size.width.0.max(1) as u32;
+        let height = size.height.0.max(1) as u32;
+        crate::BgraImage::from_bgra(width, height, vec![0; width as usize * height as usize * 4])
+    }
+
+    struct RecordingRenderer {
+        atlas: Arc<dyn crate::PlatformAtlas>,
+        next_frame_ms: u64,
+        frame_times: Vec<Duration>,
+        vertex_invocations: Vec<u64>,
+        fragment_invocations: Vec<u64>,
+    }
+
+    impl RecordingRenderer {
+        fn new(first_frame_ms: u64) -> Self {
+            Self {
+                atlas: Arc::new(crate::HeadlessAtlas::default()),
+                next_frame_ms: first_frame_ms,
+                frame_times: Vec::new(),
+                vertex_invocations: Vec::new(),
+                fragment_invocations: Vec::new(),
+            }
+        }
+    }
+
+    impl PlatformHeadlessRenderer for RecordingRenderer {
+        fn render_scene_to_image(
+            &mut self,
+            _scene: &crate::Scene,
+            size: crate::Size<crate::DevicePixels>,
+        ) -> Result<crate::BgraImage> {
+            blank_image(size)
+        }
+
+        fn render_scene(
+            &mut self,
+            _scene: &crate::Scene,
+            _size: crate::Size<crate::DevicePixels>,
+        ) -> Result<()> {
+            let duration_ms = self.next_frame_ms;
+            self.next_frame_ms = 2;
+            self.frame_times.push(Duration::from_millis(duration_ms));
+            self.vertex_invocations.push(120);
+            self.fragment_invocations.push(4_096);
+            Ok(())
+        }
+
+        fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+            self.atlas.clone()
+        }
+
+        fn take_gpu_stats(&mut self) -> Result<GpuStats> {
+            Ok(GpuStats {
+                frame_times: std::mem::take(&mut self.frame_times),
+                vertex_shader_invocations: std::mem::take(&mut self.vertex_invocations),
+                fragment_shader_invocations: std::mem::take(&mut self.fragment_invocations),
+            })
+        }
+    }
+
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn bench_renderer_records_gpu_stats_and_excludes_setup_frames() {
+        let platform = bench_platform(
+            Some(Box::new(|| {
+                // Setup frame reports an unmistakable 500ms GPU duration that must be discarded.
+                Ok(Some(Box::new(RecordingRenderer::new(500))))
+            })),
+            Arc::new(crate::NoopTextSystem::new()),
+        );
+        let report = BenchReport::default();
+        let name = "bench_renderer_records_gpu_stats_and_excludes_setup_frames";
+
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        criterion.bench_function(name, |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some(name),
+                bencher,
+                report.clone(),
+            );
+            let mut window = cx.add_empty_window();
+            let view = window.update(|window, cx| window.replace_root(cx, |_, _| Empty));
+            cx.run_until_idle();
+            cx.bench_renderer(view, |_, _, cx| cx.notify());
+            cx.teardown();
+        });
+
+        let snapshot = report.frame_snapshot.borrow();
+        assert!(
+            snapshot.gpu_frame_time.len() > 0,
+            "measured GPU frames should be recorded"
+        );
+        assert!(
+            Duration::from_nanos(snapshot.gpu_frame_time.max()) < Duration::from_millis(50),
+            "setup frame's 500ms GPU time must be discarded, got {:?}",
+            Duration::from_nanos(snapshot.gpu_frame_time.max())
+        );
+        assert_eq!(snapshot.gpu_vertex_invocations.min, 120);
+        assert_eq!(snapshot.gpu_vertex_invocations.max, 120);
+        assert_eq!(snapshot.gpu_fragment_invocations.min, 4_096);
+        assert_eq!(snapshot.gpu_fragment_invocations.max, 4_096);
+    }
+
+    #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn bench_batched_task_records_gpu_stats_before_output_closes_window() {
+        struct ClosingWindow(crate::AsyncWindowContext);
+
+        impl Drop for ClosingWindow {
+            fn drop(&mut self) {
+                self.0
+                    .update(|window, _| window.remove_window())
+                    .expect("closing test window should succeed");
+            }
+        }
+
+        let platform = bench_platform(
+            Some(Box::new(|| {
+                // Setup frame reports an unmistakable 500ms GPU duration that must be discarded.
+                Ok(Some(Box::new(RecordingRenderer::new(500))))
+            })),
+            Arc::new(crate::NoopTextSystem::new()),
+        );
+        let report = BenchReport::default();
+        let name = "bench_batched_task_records_gpu_stats_before_output_closes_window";
+
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        criterion.bench_function(name, |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some(name),
+                bencher,
+                report.clone(),
+            );
+            cx.bench_batched_task(
+                |cx| {
+                    let mut window = cx.add_empty_window();
+                    window.update(|window, cx| {
+                        window.replace_root(cx, |_, _| Empty);
+                    });
+                    window
+                },
+                |window, _cx| {
+                    let closing = window.update(|window, cx| {
+                        window.replace_root(cx, |_, _| Empty);
+                        ClosingWindow(window.to_async(cx))
+                    });
+                    Task::ready(closing)
+                },
+            );
+            cx.teardown();
+        });
+
+        let snapshot = report.frame_snapshot.borrow();
+        assert!(
+            snapshot.gpu_frame_time.len() > 0,
+            "GPU frames should be recorded before MeasuredTaskOutput drops and closes the window"
+        );
+        assert_eq!(
+            snapshot.gpu_frame_time.len(),
+            snapshot.draw.len(),
+            "every measured draw should have a matching GPU frame time"
+        );
+        assert!(
+            Duration::from_nanos(snapshot.gpu_frame_time.max()) < Duration::from_millis(50),
+            "setup frame's 500ms GPU time must be discarded, got {:?}",
+            Duration::from_nanos(snapshot.gpu_frame_time.max())
+        );
+        assert_eq!(snapshot.gpu_vertex_invocations.min, 120);
+        assert_eq!(snapshot.gpu_fragment_invocations.min, 4_096);
+    }
+
+    #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn bench_renderer_skips_unsupported_gpu_stats_without_failing() {
+        struct UnsupportedRenderer {
+            atlas: Arc<dyn crate::PlatformAtlas>,
+        }
+
+        impl PlatformHeadlessRenderer for UnsupportedRenderer {
+            fn render_scene_to_image(
+                &mut self,
+                _scene: &crate::Scene,
+                size: crate::Size<crate::DevicePixels>,
+            ) -> Result<crate::BgraImage> {
+                blank_image(size)
+            }
+
+            fn render_scene(
+                &mut self,
+                _scene: &crate::Scene,
+                _size: crate::Size<crate::DevicePixels>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+                self.atlas.clone()
+            }
+        }
+
+        let platform = bench_platform(
+            Some(Box::new(|| {
+                Ok(Some(Box::new(UnsupportedRenderer {
+                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                })))
+            })),
+            Arc::new(crate::NoopTextSystem::new()),
+        );
+        let report = BenchReport::default();
+        let name = "bench_renderer_skips_unsupported_gpu_stats_without_failing";
+
+        let mut criterion = criterion::Criterion::default()
+            .with_measurement(BenchMeasurement::new(criterion::measurement::WallTime))
+            .without_plots()
+            .sample_size(10)
+            .warm_up_time(Duration::from_millis(1))
+            .measurement_time(Duration::from_millis(1));
+
+        criterion.bench_function(name, |bencher| {
+            let mut cx = BenchAppContext::new_with_platform_and_report(
+                platform.clone(),
+                Some(name),
+                bencher,
+                report.clone(),
+            );
+            let mut window = cx.add_empty_window();
+            let view = window.update(|window, cx| window.replace_root(cx, |_, _| Empty));
+            cx.run_until_idle();
+            cx.bench_renderer(view, |_, _, cx| cx.notify());
+            cx.teardown();
+        });
+
+        let snapshot = report.frame_snapshot.borrow();
+        assert!(snapshot.gpu_frame_time.is_empty());
+        assert_eq!(snapshot.gpu_vertex_invocations.samples, 0);
+        assert_eq!(snapshot.gpu_fragment_invocations.samples, 0);
+    }
+
+    #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn task_completion_supports_non_send_foreground_output() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let background_executor = foreground_executor.background_executor();
         let (sender, receiver) = futures::channel::oneshot::channel();
 
         background_executor

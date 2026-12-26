@@ -1,5 +1,8 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
+#[path = "example_support/fonts.rs"]
+mod example_support;
+
 use std::{
     borrow::Cow,
     ops::{Deref, DerefMut},
@@ -100,7 +103,7 @@ struct Specimen {
 }
 
 impl Specimen {
-    pub fn new(id: usize) -> Self {
+    fn new(id: usize) -> Self {
         let string = SharedString::new_static("The quick brown fox jumps over the lazy dog");
         let id_string = format!("specimen-{}", id);
         let id = ElementId::Name(id_string.into());
@@ -113,12 +116,12 @@ impl Specimen {
         }
     }
 
-    pub fn invert(mut self) -> Self {
+    fn invert(mut self) -> Self {
         self.invert = !self.invert;
         self
     }
 
-    pub fn scale(mut self, scale: f32) -> Self {
+    fn scale(mut self, scale: f32) -> Self {
         self.scale = scale;
         self
     }
@@ -171,7 +174,7 @@ struct CharacterGrid {
 }
 
 impl CharacterGrid {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             scale: 1.0,
             invert: false,
@@ -179,7 +182,7 @@ impl CharacterGrid {
         }
     }
 
-    pub fn scale(mut self, scale: f32) -> Self {
+    fn scale(mut self, scale: f32) -> Self {
         self.scale = scale;
         self
     }
@@ -266,19 +269,15 @@ impl TextExample {
     }
 }
 
-const FONT_FAMILIES: [&str; 5] = [
-    ".ZedMono",
-    ".SystemUIFont",
-    "Menlo",
-    "Monaco",
-    "Courier New",
-];
+const FONT_FAMILIES: [&str; 5] = ["Lilex", ".SystemUIFont", "Menlo", "Monaco", "Courier New"];
 
 impl Render for TextExample {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tcx = cx.text_context();
         let colors = cx.default_colors().clone();
 
+        let font_size = tcx.font_size;
+        let line_height = tcx.line_height;
         let type_scale = tcx.type_scale;
 
         let step_down_2 = 1.0 / (type_scale * type_scale);
@@ -319,6 +318,21 @@ impl Render for TextExample {
                     .overflow_x_hidden()
                     .bg(rgb(0xffffff))
                     .size_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p_3()
+                            .text_size(px(font_size))
+                            .line_height(relative(line_height))
+                            .children([
+                                div().child("CJK: 中文「日本語」한글"),
+                                div().child(
+                                    "Kana: が / か\u{3099}; Hangul: 각 / \u{1100}\u{1161}\u{11a8}",
+                                ),
+                                div().child("Emoji: 😀 ❤️ ❤\u{fe0e} 👍🏽 🇯🇵 1\u{fe0f}\u{20e3} 👩‍💻 👨‍👩‍👧‍👦"),
+                            ]),
+                    )
                     .child(div().child(CharacterGrid::new().scale(base)))
                     .child(
                         div()
@@ -348,6 +362,9 @@ impl Render for TextExample {
 
 fn run_example() {
     application().run(|cx: &mut App| {
+        if !example_support::load_fonts(cx) {
+            return;
+        }
         cx.set_menus(vec![Menu {
             name: "GPUI Typography".into(),
             disabled: false,
@@ -366,33 +383,35 @@ fn run_example() {
         cx.init_colors();
         cx.set_global(GlobalTextContext(Arc::new(TextContext::default())));
 
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("GPUI Typography".into()),
-                        ..Default::default()
-                    }),
-                    window_bounds: Some(WindowBounds::Windowed(bounds(
-                        point(px(0.0), px(0.0)),
-                        size(px(920.), px(720.)),
-                    ))),
+        let opening = cx.open_window(
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("GPUI Typography".into()),
                     ..Default::default()
-                },
-                |_window, cx| {
-                    cx.new(|_cx| TextExample {
-                        next_id: 0,
-                        font_family: ".ZedMono".into(),
-                    })
-                },
-            )
-            .unwrap();
+                }),
+                window_bounds: Some(WindowBounds::Windowed(bounds(
+                    point(px(0.0), px(0.0)),
+                    size(px(920.), px(720.)),
+                ))),
+                ..Default::default()
+            },
+            |_window, cx| {
+                cx.new(|_cx| TextExample {
+                    next_id: 0,
+                    font_family: "Lilex".into(),
+                })
+            },
+        );
 
-        window
-            .update(cx, |_view, _window, cx| {
-                cx.activate(true);
+        cx.spawn(async move |cx| {
+            let window = opening.await?;
+            cx.update(|cx| {
+                window.update(cx, |_view, _window, cx| {
+                    cx.activate(true);
+                })
             })
-            .unwrap();
+        })
+        .detach_and_log_err(cx);
     });
 }
 

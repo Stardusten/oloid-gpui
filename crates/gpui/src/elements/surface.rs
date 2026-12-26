@@ -1,20 +1,22 @@
 use crate::{
-    App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    ObjectFit, Pixels, Style, StyleRefinement, Styled, Window,
+    App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId, ObjectFit,
+    Pixels, Style, StyleRefinement, Styled, Window,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use crate::{DevicePixels, Size};
-#[cfg(target_os = "macos")]
-use core_video::pixel_buffer::CVPixelBuffer;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use objc2_core_foundation::CFRetained;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use refineable::Refineable;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::sync::Arc;
 
 /// A source of a surface's content.
 pub enum SurfaceSource {
-    /// A macOS image buffer from CoreVideo
-    #[cfg(target_os = "macos")]
-    Surface(CVPixelBuffer),
+    /// A CoreVideo image buffer
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Surface(CFRetained<CVPixelBuffer>),
     /// A GPU texture handle (type-erased to avoid depending on wgpu).
     ///
     /// Expected to be `Arc<wgpu::Texture>` created on the window's
@@ -33,7 +35,7 @@ pub enum SurfaceSource {
 impl Clone for SurfaceSource {
     fn clone(&self) -> Self {
         match *self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             SurfaceSource::Surface(ref buf) => SurfaceSource::Surface(buf.clone()),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             SurfaceSource::Texture { ref texture, size } => SurfaceSource::Texture {
@@ -45,12 +47,12 @@ impl Clone for SurfaceSource {
 }
 
 impl std::fmt::Debug for SurfaceSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
-            #[cfg(target_os = "macos")]
-            SurfaceSource::Surface(ref buf) => f.debug_tuple("Surface").field(buf).finish(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            SurfaceSource::Surface(ref buf) => _f.debug_tuple("Surface").field(buf).finish(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            SurfaceSource::Texture { size, .. } => f
+            SurfaceSource::Texture { size, .. } => _f
                 .debug_struct("Texture")
                 .field("size", &size)
                 .finish_non_exhaustive(),
@@ -58,9 +60,9 @@ impl std::fmt::Debug for SurfaceSource {
     }
 }
 
-#[cfg(target_os = "macos")]
-impl From<CVPixelBuffer> for SurfaceSource {
-    fn from(value: CVPixelBuffer) -> Self {
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
+    fn from(value: CFRetained<CVPixelBuffer>) -> Self {
         SurfaceSource::Surface(value)
     }
 }
@@ -73,7 +75,12 @@ pub struct Surface {
 }
 
 /// Create a new surface element.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "freebsd"
+))]
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
         source: source.into(),
@@ -131,23 +138,36 @@ impl Element for Surface {
         _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         #[cfg_attr(
-            not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")),
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "freebsd"
+            )),
             allow(unused_variables)
         )]
         bounds: Bounds<Pixels>,
         _: &mut Self::RequestLayoutState,
         _: &mut Self::PrepaintState,
         #[cfg_attr(
-            not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")),
+            not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "freebsd"
+            )),
             allow(unused_variables)
         )]
         window: &mut Window,
         _: &mut App,
     ) {
         match &self.source {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             SurfaceSource::Surface(surface) => {
-                let size = crate::size(surface.get_width().into(), surface.get_height().into());
+                let size = crate::size(
+                    CVPixelBufferGetWidth(surface).into(),
+                    CVPixelBufferGetHeight(surface).into(),
+                );
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 // TODO: Add support for corner_radii
                 window.paint_surface(new_bounds, surface.clone());
@@ -160,14 +180,6 @@ impl Element for Surface {
             #[allow(unreachable_patterns)]
             _ => {}
         }
-    }
-}
-
-impl IntoElement for Surface {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -233,13 +245,16 @@ mod tests {
                 _cx: &mut Context<Self>,
             ) -> impl IntoElement {
                 let texture = Arc::clone(&self.texture);
-                canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    window.paint_surface(
-                        bounds,
-                        texture,
-                        size(DevicePixels(64), DevicePixels(64)),
-                    );
-                })
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        window.paint_surface(
+                            bounds,
+                            texture,
+                            size(DevicePixels(64), DevicePixels(64)),
+                        );
+                    },
+                )
                 .w(px(64.))
                 .h(px(64.))
             }
@@ -258,13 +273,11 @@ mod tests {
             cx.update_window(window, |_, window, _| {
                 let surfaces = window.painted_surfaces();
                 assert_eq!(surfaces.len(), 1);
-                assert!(
-                    surfaces[0]
-                        .texture
-                        .downcast_ref::<DummyTexture>()
-                        .is_some()
+                assert!(surfaces[0].texture.downcast_ref::<DummyTexture>().is_some());
+                assert_eq!(
+                    surfaces[0].texture_size,
+                    size(DevicePixels(64), DevicePixels(64))
                 );
-                assert_eq!(surfaces[0].texture_size, size(DevicePixels(64), DevicePixels(64)));
             })
             .unwrap();
         }

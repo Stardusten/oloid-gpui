@@ -1,5 +1,8 @@
 #![cfg_attr(target_family = "wasm", no_main)]
 
+#[path = "example_support/fonts.rs"]
+mod example_support;
+
 use gpui::{
     App, Context, Global, Menu, MenuItem, SharedString, SystemMenuType, Window, WindowOptions,
     actions, div, prelude::*,
@@ -24,6 +27,9 @@ impl Render for SetMenus {
 
 fn run_example() {
     application().run(|cx: &mut App| {
+        if !example_support::load_fonts(cx) {
+            return;
+        }
         cx.set_global(AppState::new());
 
         // Bring the menu bar to the foreground (so you can see the menu bar)
@@ -35,7 +41,7 @@ fn run_example() {
         // Add menu items
         set_app_menus(cx);
         cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| SetMenus {}))
-            .unwrap();
+            .detach_and_log_err(cx);
     });
 }
 
@@ -95,7 +101,7 @@ fn set_app_menus(cx: &mut App) {
     cx.set_menus([Menu::new("set_menus").items([
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),
-        MenuItem::action("Disabled Item", gpui::NoAction).disabled(true),
+        MenuItem::action("Disabled Item", ToggleCheck).disabled(true),
         MenuItem::submenu(Menu::new("Disabled Submenu").disabled(true)),
         MenuItem::separator(),
         MenuItem::action("List Mode", ToggleCheck).checked(app_state.view_mode == ViewMode::List),

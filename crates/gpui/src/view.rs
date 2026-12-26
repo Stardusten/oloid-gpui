@@ -1,15 +1,16 @@
+use crate::Point;
 use crate::{
-    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Element, ElementId,
-    ElementScale, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement, IsZero,
-    LayoutId, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce, Style,
-    StyleRefinement, TextStyle, WeakEntity,
+    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity,
+    EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
+    RenderOnce, Style, StyleRefinement, WeakEntity,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
-use collections::FxHashSet;
 use refineable::Refineable;
-use std::mem;
-use std::{any::TypeId, fmt, ops::Range};
+use std::{
+    any::{TypeId, type_name},
+    fmt,
+};
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
 ///
@@ -20,6 +21,7 @@ use std::{any::TypeId, fmt, ops::Range};
 pub struct AnyView {
     entity: AnyEntity,
     render: fn(&AnyView, &mut Window, &mut App) -> AnyElement,
+    view_type_name: &'static str,
 }
 
 impl<V: Render> From<Entity<V>> for AnyView {
@@ -27,6 +29,7 @@ impl<V: Render> From<Entity<V>> for AnyView {
         AnyView {
             entity: value.into_any(),
             render: any_view::render::<V>,
+            view_type_name: type_name::<V>(),
         }
     }
 }
@@ -38,7 +41,7 @@ impl AnyView {
     /// [Context::notify] was called on the backing entity since it was rendered
     /// (or [Window::refresh] is called, which ignores caching).
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
-        ViewElement::new(self).cached(style)
+        self.into_element().cached(style)
     }
 
     /// Convert this to a weak handle.
@@ -46,6 +49,7 @@ impl AnyView {
         AnyWeakView {
             entity: self.entity.downgrade(),
             render: self.render,
+            view_type_name: self.view_type_name,
         }
     }
 
@@ -57,6 +61,7 @@ impl AnyView {
             Err(entity) => Err(Self {
                 entity,
                 render: self.render,
+                view_type_name: self.view_type_name,
             }),
         }
     }
@@ -88,8 +93,16 @@ impl View for AnyView {
         Some(self.entity.entity_id())
     }
 
+    #[cfg(not(gpui_hot_reload))]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         (self.render)(&self, window, cx)
+    }
+
+    // The stored function pointer was captured from the original binary, so it must be looked up
+    // in the jump table to reach the patched render.
+    #[cfg(gpui_hot_reload)]
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        subsecond::HotFn::current(self.render).call((&self, window, cx))
     }
 }
 
@@ -97,7 +110,12 @@ impl<V: 'static + Render> IntoElement for Entity<V> {
     type Element = ViewElement<Entity<V>>;
 
     fn into_element(self) -> Self::Element {
-        ViewElement::new(self)
+        ViewElement::with_type_name(self, type_name::<V>())
+    }
+
+    #[inline(never)]
+    fn into_any_element(self) -> AnyElement {
+        self.into_element().into_any()
     }
 }
 
@@ -105,7 +123,8 @@ impl IntoElement for AnyView {
     type Element = ViewElement<AnyView>;
 
     fn into_element(self) -> Self::Element {
-        ViewElement::new(self)
+        let view_type_name = self.view_type_name;
+        ViewElement::with_type_name(self, view_type_name)
     }
 }
 
@@ -113,6 +132,7 @@ impl IntoElement for AnyView {
 pub struct AnyWeakView {
     entity: AnyWeakEntity,
     render: fn(&AnyView, &mut Window, &mut App) -> AnyElement,
+    view_type_name: &'static str,
 }
 
 impl AnyWeakView {
@@ -122,6 +142,7 @@ impl AnyWeakView {
         Some(AnyView {
             entity,
             render: self.render,
+            view_type_name: self.view_type_name,
         })
     }
 }
@@ -131,6 +152,7 @@ impl<V: 'static + Render> From<WeakEntity<V>> for AnyWeakView {
         AnyWeakView {
             entity: view.into(),
             render: any_view::render::<V>,
+            view_type_name: type_name::<V>(),
         }
     }
 }
@@ -158,13 +180,8 @@ mod any_view {
         cx: &mut App,
     ) -> AnyElement {
         let view = view.clone().downcast::<V>().unwrap();
-        // Record the view's Render type name so the accessibility debug dump can
-        // attribute nodes to the view that produced them.
         #[cfg(debug_assertions)]
-        window
-            .a11y
-            .view_type_names
-            .insert(view.entity_id(), std::any::type_name::<V>());
+        window.record_a11y_view_type(view.entity_id(), std::any::type_name::<V>());
         view.update(cx, |view, cx| view.render(window, cx).into_any_element())
     }
 }
@@ -231,7 +248,7 @@ impl<T: Render> Entity<T> {
     /// uncached case.
     #[track_caller]
     pub fn cached(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
-        ViewElement::new(self).cached(style)
+        ViewElement::with_type_name(self, type_name::<T>()).cached(style)
     }
 }
 
@@ -260,32 +277,17 @@ pub enum ViewCacheMissReason {
     A11y,
 }
 
-/// Request layout state for [`ViewElement`], distinguishing uncached and cached-leaf
-/// paths so `prepaint` and `paint` handle `ViewElementState` consistently.
-#[doc(hidden)]
-pub enum ViewRequestLayoutState {
-    Uncached(Option<AnyElement>),
-    CachedLeaf,
-}
-
-#[doc(hidden)]
-pub enum ViewPrepaintState {
-    Rendered(AnyElement),
-    Reused {
-        delta: Point<Pixels>,
-        mask: Option<ContentMask<Pixels>>,
-    },
-}
-
 /// The element type for [`View`] implementations. Wraps a `View` and hooks it
 /// into layout, prepaint, and paint. Constructed via [`ViewElement::new`].
 #[doc(hidden)]
 pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
-    cache: Option<StyleRefinement>,
+    cached_style: Option<StyleRefinement>,
     isolated: bool,
     on_reuse: Option<Box<dyn FnMut(Point<Pixels>)>>,
+    #[cfg(feature = "profiler")]
+    view_type_name: &'static str,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
 }
@@ -294,12 +296,22 @@ impl<V: View> ViewElement<V> {
     /// Wrap a [`View`] as an element.
     #[track_caller]
     pub fn new(view: V) -> Self {
+        Self::with_type_name(view, type_name::<V>())
+    }
+
+    /// Wraps a view whose draw time profiling attributes to `view_type_name`,
+    /// such as an entity's type rather than [`Entity`]'s.
+    #[track_caller]
+    #[cfg_attr(not(feature = "profiler"), expect(unused_variables))]
+    pub(crate) fn with_type_name(view: V, view_type_name: &'static str) -> Self {
         let entity_id = view.entity_id();
         ViewElement {
             entity_id,
-            cache: None,
+            cached_style: None,
             isolated: false,
             on_reuse: None,
+            #[cfg(feature = "profiler")]
+            view_type_name,
             view: Some(view),
             #[cfg(debug_assertions)]
             source: core::panic::Location::caller(),
@@ -330,69 +342,32 @@ impl<V: View> ViewElement<V> {
     /// Reach this through [`Entity::cached`] or [`AnyView::cached`], which are
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
-        self.cache = Some(style);
+        self.cached_style = Some(style);
         self
     }
 }
 
-impl<V: View> IntoElement for ViewElement<V> {
-    type Element = Self;
+#[cfg(not(gpui_hot_reload))]
+#[inline]
+fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+    view.render(window, cx).into_any_element()
+}
 
-    fn into_element(self) -> Self::Element {
-        self
+/// Every view and component render passes through this hot-patchable boundary, so the
+/// patched code for that render and everything it calls runs on the next frame.
+#[cfg(gpui_hot_reload)]
+fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+    #[inline(never)]
+    fn render_view_impl<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
+        view.render(window, cx).into_any_element()
     }
-}
 
-pub(crate) struct ViewElementState {
-    pub(crate) prepaint_range: Range<PrepaintStateIndex>,
-    pub(crate) paint_range: Range<PaintIndex>,
-    pub(crate) cache_key: ViewElementCacheKey,
-    accessed_entities: FxHashSet<EntityId>,
-    pub(crate) last_visited_frame: u64,
-    pub(crate) last_painted_frame: u64,
-}
-
-pub(crate) struct ViewElementCacheKey {
-    pub(crate) bounds: Bounds<Pixels>,
-    pub(crate) content_mask: ContentMask<Pixels>,
-    text_style: TextStyle,
-    element_scale: ElementScale,
-    rem_size: Pixels,
-}
-
-/// True when the newly visible portion of `bounds` (shifted back by `-delta` into
-/// the cached frame's coordinates) lies wholly inside `prev_mask`, meaning no
-/// primitive that was culled on the cached frame can become newly visible.
-fn content_mask_allows_reuse(
-    prev_mask: ContentMask<Pixels>,
-    bounds: Bounds<Pixels>,
-    content_mask: ContentMask<Pixels>,
-    delta: Point<Pixels>,
-) -> bool {
-    let new_visible = bounds.intersect(&content_mask.bounds);
-    if new_visible.is_empty() {
-        return true;
-    }
-    const EPS: f32 = 1e-3;
-    let shifted_left = f32::from(new_visible.origin.x - delta.x);
-    let shifted_top = f32::from(new_visible.origin.y - delta.y);
-    let shifted_right = shifted_left + f32::from(new_visible.size.width);
-    let shifted_bottom = shifted_top + f32::from(new_visible.size.height);
-
-    let prev_left = f32::from(prev_mask.bounds.origin.x);
-    let prev_top = f32::from(prev_mask.bounds.origin.y);
-    let prev_right = prev_left + f32::from(prev_mask.bounds.size.width);
-    let prev_bottom = prev_top + f32::from(prev_mask.bounds.size.height);
-
-    shifted_left >= prev_left - EPS
-        && shifted_top >= prev_top - EPS
-        && shifted_right <= prev_right + EPS
-        && shifted_bottom <= prev_bottom + EPS
+    subsecond::HotFn::current(render_view_impl::<V>).call((view, window, cx))
 }
 
 impl<V: View> Element for ViewElement<V> {
-    type RequestLayoutState = ViewRequestLayoutState;
-    type PrepaintState = ViewPrepaintState;
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = Option<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
@@ -408,49 +383,35 @@ impl<V: View> Element for ViewElement<V> {
 
     fn request_layout(
         &mut self,
-        _global_id: Option<&GlobalElementId>,
+        _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         if let Some(entity_id) = self.entity_id {
             // Stateful path: create a reactive boundary.
-            window.with_rendered_view(entity_id, |window| {
-                let caching_disabled = window.is_inspector_picking(cx) || window.is_a11y_active();
-                match (self.cache.as_ref(), caching_disabled) {
-                    (Some(style), false) => {
-                        let mut root_style = Style::default();
-                        root_style.refine(style);
-                        let layout_id = window.request_layout(root_style, None, cx);
-                        (layout_id, ViewRequestLayoutState::CachedLeaf)
-                    }
-                    _ => {
-                        let mut element = self
-                            .view
-                            .take()
-                            .unwrap()
-                            .render(window, cx)
-                            .into_any_element();
-                        let layout_id = element.request_layout(window, cx);
-                        (layout_id, ViewRequestLayoutState::Uncached(Some(element)))
-                    }
-                }
-            })
+            #[cfg(feature = "profiler")]
+            let start = window.begin_view_profile();
+            let view = &mut self.view;
+            let layout = request_layout_view(
+                entity_id,
+                self.cached_style.as_ref(),
+                window,
+                cx,
+                &mut |window, cx| render_view(view.take().unwrap(), window, cx),
+            );
+            #[cfg(feature = "profiler")]
+            window.end_view_profile(
+                start,
+                self.view_type_name,
+                crate::profiler::ViewPhase::RequestLayout,
+            );
+            layout
         } else {
             // Stateless path: isolate subtree via type name (no entity identity).
-            window.with_id(
-                ElementId::Name(std::any::type_name::<V>().into()),
-                |window| {
-                    let mut element = self
-                        .view
-                        .take()
-                        .unwrap()
-                        .render(window, cx)
-                        .into_any_element();
-                    let layout_id = element.request_layout(window, cx);
-                    (layout_id, ViewRequestLayoutState::Uncached(Some(element)))
-                },
-            )
+            request_layout_component(type_name::<V>(), window, cx, &mut |window, cx| {
+                render_view(self.view.take().unwrap(), window, cx)
+            })
         }
     }
 
@@ -459,179 +420,34 @@ impl<V: View> Element for ViewElement<V> {
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
+        element: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> ViewPrepaintState {
+    ) -> Option<AnyElement> {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
-            window.set_view_id(entity_id);
-            window.with_rendered_view(entity_id, |window| match request_layout {
-                ViewRequestLayoutState::Uncached(element) => {
-                    let mut element = element.take().unwrap();
-                    if self.cache.is_some() {
-                        window.record_view_cache_event(entity_id, Some(ViewCacheMissReason::A11y));
-                    }
-                    element.prepaint(window, cx);
-                    ViewPrepaintState::Rendered(element)
-                }
-                ViewRequestLayoutState::CachedLeaf => {
-                    window.with_element_state::<ViewElementState, _>(
-                        global_id.unwrap(),
-                        |element_state, window| {
-                            let content_mask = window.content_mask();
-                            let text_style = window.text_style();
-                            let element_scale = window.element_scale();
-                            let rem_size = window.rem_size();
-
-                            let previous_frame = window.previous_frame();
-                            let mut reuse_delta = Point::default();
-                            let mut reuse_mask: Option<ContentMask<Pixels>> = None;
-                            let miss_reason = match element_state.as_ref() {
-                                None => Some(ViewCacheMissReason::New),
-                                Some(state) => {
-                                    let delta = bounds.origin - state.cache_key.bounds.origin;
-                                    let same_size = state.cache_key.bounds.size == bounds.size;
-                                    let bounds_reusable = state.cache_key.bounds == bounds
-                                        || (same_size && element_scale.is_identity());
-                                    let mask_reusable = (state.cache_key.content_mask
-                                        == content_mask
-                                        && delta.is_zero())
-                                        || (bounds_reusable
-                                            && element_scale.is_identity()
-                                            && content_mask_allows_reuse(
-                                                state.cache_key.content_mask,
-                                                bounds,
-                                                content_mask,
-                                                delta,
-                                            ));
-
-                                    if previous_frame == 0
-                                        || state.last_visited_frame != previous_frame
-                                        || state.last_painted_frame != previous_frame
-                                    {
-                                        Some(ViewCacheMissReason::New)
-                                    } else if window.dirty_views.contains(&entity_id) {
-                                        Some(ViewCacheMissReason::Dirty)
-                                    } else if window.refreshing {
-                                        Some(ViewCacheMissReason::Refresh)
-                                    } else if !bounds_reusable {
-                                        Some(ViewCacheMissReason::Bounds)
-                                    } else if !mask_reusable {
-                                        Some(ViewCacheMissReason::ContentMask)
-                                    } else if state.cache_key.text_style != text_style {
-                                        Some(ViewCacheMissReason::TextStyle)
-                                    } else if state.cache_key.element_scale != element_scale {
-                                        Some(ViewCacheMissReason::Scale)
-                                    } else if state.cache_key.rem_size != rem_size {
-                                        Some(ViewCacheMissReason::RemSize)
-                                    } else {
-                                        reuse_delta = delta;
-                                        if !delta.is_zero()
-                                            || state.cache_key.content_mask != content_mask
-                                        {
-                                            reuse_mask = Some(content_mask);
-                                        }
-                                        None
-                                    }
-                                }
-                            };
-
-                            if let Some(mut element_state) = element_state
-                                && miss_reason.is_none()
-                                && window.can_reuse_prepaint(&element_state.prepaint_range)
-                                && window.can_reuse_paint(&element_state.paint_range)
-                            {
-                                window.record_view_cache_event(entity_id, None);
-                                let prepaint_start = window.prepaint_index();
-                                window.reuse_prepaint_with_offset(
-                                    element_state.prepaint_range.clone(),
-                                    reuse_delta,
-                                    reuse_mask,
-                                );
-                                cx.entities
-                                    .extend_accessed(&element_state.accessed_entities);
-                                let prepaint_end = window.prepaint_index();
-                                element_state.prepaint_range = prepaint_start..prepaint_end;
-                                element_state.cache_key.bounds = bounds;
-                                let mut shifted_prev = element_state.cache_key.content_mask;
-                                shifted_prev.bounds.origin += reuse_delta;
-                                element_state.cache_key.content_mask =
-                                    shifted_prev.intersect(&content_mask);
-                                element_state.last_visited_frame = window.frame_number;
-
-                                return (
-                                    ViewPrepaintState::Reused {
-                                        delta: reuse_delta,
-                                        mask: reuse_mask,
-                                    },
-                                    element_state,
-                                );
-                            }
-
-                            window.record_view_cache_event(
-                                entity_id,
-                                Some(miss_reason.unwrap_or(ViewCacheMissReason::New)),
-                            );
-
-                            let refreshing = if self.isolated {
-                                window.refreshing
-                            } else {
-                                mem::replace(&mut window.refreshing, true)
-                            };
-                            let prepaint_start = window.prepaint_index();
-                            let (element, accessed_entities) =
-                                cx.detect_accessed_entities(|cx| {
-                                    cx.entities.accessed_entities.get_mut().insert(entity_id);
-                                    let mut element = self
-                                        .view
-                                        .take()
-                                        .unwrap()
-                                        .render(window, cx)
-                                        .into_any_element();
-                                    element.layout_as_root(bounds.size.into(), window, cx);
-                                    element.prepaint_at(bounds.origin, window, cx);
-                                    element
-                                });
-
-                            window.seal_hitbox_base_masks_since(&prepaint_start);
-                            let prepaint_end = window.prepaint_index();
-                            window.refreshing = refreshing;
-
-                            (
-                                ViewPrepaintState::Rendered(element),
-                                ViewElementState {
-                                    accessed_entities,
-                                    prepaint_range: prepaint_start..prepaint_end,
-                                    paint_range: PaintIndex::default()..PaintIndex::default(),
-                                    cache_key: ViewElementCacheKey {
-                                        bounds,
-                                        content_mask,
-                                        text_style,
-                                        element_scale,
-                                        rem_size,
-                                    },
-                                    last_visited_frame: window.frame_number,
-                                    last_painted_frame: 0,
-                                },
-                            )
-                        },
-                    )
-                }
-            })
+            #[cfg(feature = "profiler")]
+            let start = window.begin_view_profile();
+            let prepainted = window.prepaint_view(
+                self.isolated,
+                self.cached_style.is_some(),
+                entity_id,
+                global_id,
+                bounds,
+                element,
+                cx,
+                &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
+            );
+            #[cfg(feature = "profiler")]
+            window.end_view_profile(
+                start,
+                self.view_type_name,
+                crate::profiler::ViewPhase::Prepaint,
+            );
+            prepainted
         } else {
             // Stateless path: just prepaint the element.
-            let mut element = match request_layout {
-                ViewRequestLayoutState::Uncached(el) => el.take().unwrap(),
-                _ => unreachable!("stateless view always uses Uncached"),
-            };
-            window.with_id(
-                ElementId::Name(std::any::type_name::<V>().into()),
-                |window| {
-                    element.prepaint(window, cx);
-                },
-            );
-            ViewPrepaintState::Rendered(element)
+            prepaint_component(type_name::<V>(), element, window, cx)
         }
     }
 
@@ -640,70 +456,33 @@ impl<V: View> Element for ViewElement<V> {
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
+        _request_layout: &mut Self::RequestLayoutState,
         element: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
-            window.with_rendered_view(entity_id, |window| match request_layout {
-                ViewRequestLayoutState::CachedLeaf => {
-                    window.with_element_state::<ViewElementState, _>(
-                        global_id.unwrap(),
-                        |element_state, window| {
-                            let mut element_state = element_state.unwrap();
-
-                            let paint_start = window.paint_index();
-
-                            match element {
-                                ViewPrepaintState::Rendered(element) => {
-                                    let refreshing = if self.isolated {
-                                        window.refreshing
-                                    } else {
-                                        mem::replace(&mut window.refreshing, true)
-                                    };
-                                    element.paint(window, cx);
-                                    window.refreshing = refreshing;
-                                }
-                                ViewPrepaintState::Reused { delta, mask } => {
-                                    window.reuse_paint_with_offset(
-                                        element_state.paint_range.clone(),
-                                        *delta,
-                                        *mask,
-                                    );
-                                    if !delta.is_zero()
-                                        && let Some(on_reuse) = self.on_reuse.as_mut()
-                                    {
-                                        on_reuse(*delta);
-                                    }
-                                }
-                            }
-
-                            let paint_end = window.paint_index();
-                            element_state.paint_range = paint_start..paint_end;
-                            element_state.last_painted_frame = window.frame_number;
-
-                            ((), element_state)
-                        },
-                    )
-                }
-                ViewRequestLayoutState::Uncached(_) => {
-                    if let ViewPrepaintState::Rendered(el) = element {
-                        el.paint(window, cx);
-                    }
-                }
-            });
+            #[cfg(feature = "profiler")]
+            let start = window.begin_view_profile();
+            window.paint_view(
+                self.isolated,
+                &mut self.on_reuse,
+                entity_id,
+                self.cached_style.is_some(),
+                global_id,
+                element,
+                cx,
+            );
+            #[cfg(feature = "profiler")]
+            window.end_view_profile(
+                start,
+                self.view_type_name,
+                crate::profiler::ViewPhase::Paint,
+            );
         } else {
             // Stateless path: just paint the element.
-            if let ViewPrepaintState::Rendered(el) = element {
-                window.with_id(
-                    ElementId::Name(std::any::type_name::<V>().into()),
-                    |window| {
-                        el.paint(window, cx);
-                    },
-                );
-            }
+            paint_component(std::any::type_name::<V>(), element, window, cx);
         }
     }
 }
@@ -717,13 +496,76 @@ impl Render for EmptyView {
     }
 }
 
+#[inline(never)]
+fn request_layout_view(
+    entity_id: EntityId,
+    cached_style: Option<&StyleRefinement>,
+    window: &mut Window,
+    cx: &mut App,
+    render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+) -> (LayoutId, Option<AnyElement>) {
+    window.with_rendered_view(entity_id, |window| {
+        let caching_disabled = window.is_inspector_picking(cx) || window.is_a11y_active();
+        match cached_style {
+            Some(style) if !caching_disabled => {
+                let mut root_style = Style::default();
+                root_style.refine(style);
+                let layout_id = window.request_layout(root_style, None, cx);
+                (layout_id, None)
+            }
+            _ => {
+                let mut element = render(window, cx);
+                let layout_id = element.request_layout(window, cx);
+                (layout_id, Some(element))
+            }
+        }
+    })
+}
+
+#[inline(never)]
+fn request_layout_component(
+    name: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+) -> (LayoutId, Option<AnyElement>) {
+    window.with_id(ElementId::from(name), |window| {
+        let mut element = render(window, cx);
+        let layout_id = element.request_layout(window, cx);
+        (layout_id, Some(element))
+    })
+}
+
+#[inline(never)]
+fn prepaint_component(
+    name: &'static str,
+    element: &mut Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    window.with_id(ElementId::from(name), |window| {
+        element.as_mut().unwrap().prepaint(window, cx);
+    });
+    Some(element.take().unwrap())
+}
+
+#[inline(never)]
+fn paint_component(
+    name: &'static str,
+    element: &mut Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.with_id(ElementId::Name(name.into()), |window| {
+        element.as_mut().unwrap().paint(window, cx);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate as gpui;
-    use crate::{
-        AppContext as _, Context, Render, StyleRefinement, TestAppContext, div, prelude::*, px,
-    };
+    use crate::{Context, Render, StyleRefinement, TestAppContext, div, prelude::*, px};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -740,7 +582,11 @@ mod tests {
         }
 
         impl Render for NestedChild {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 self.render_count.set(self.render_count.get() + 1);
                 let click_count = self.click_count.clone();
                 div()
@@ -759,7 +605,11 @@ mod tests {
         }
 
         impl Render for NestedParent {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let mut style = StyleRefinement::default();
                 style.size.width = Some(px(100.0).into());
                 style.size.height = Some(px(50.0).into());
@@ -777,7 +627,11 @@ mod tests {
         }
 
         impl Render for NestedRoot {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let mut parent_style = StyleRefinement::default();
                 parent_style.size.width = Some(px(100.0).into());
                 parent_style.size.height = Some(px(50.0).into());
@@ -838,7 +692,10 @@ mod tests {
 
         // Verify child's click hitbox and mouse listener work after relocation.
         // Note: simulate_click dispatches MouseDown + MouseUp, each triggering a window refresh.
-        vcx.simulate_click(crate::point(px(25.0), px(15.0)), crate::Modifiers::default());
+        vcx.simulate_click(
+            crate::point(px(25.0), px(15.0)),
+            crate::Modifiers::default(),
+        );
         assert_eq!(click_count.get(), 1);
         let renders_after_click1 = child_render_count.get();
 
@@ -852,7 +709,10 @@ mod tests {
         assert_eq!(child_render_count.get(), renders_after_click1);
 
         // Verify child's click target moved to its new position (y = 20..50, x = 0..50).
-        vcx.simulate_click(crate::point(px(25.0), px(35.0)), crate::Modifiers::default());
+        vcx.simulate_click(
+            crate::point(px(25.0), px(35.0)),
+            crate::Modifiers::default(),
+        );
         assert_eq!(click_count.get(), 2);
         let renders_after_click2 = child_render_count.get();
 
@@ -877,7 +737,11 @@ mod tests {
             renders: Rc<Cell<usize>>,
         }
         impl Render for LeafView {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 self.renders.set(self.renders.get() + 1);
                 div().w_full().h_full().bg(crate::red())
             }
@@ -892,7 +756,11 @@ mod tests {
             last_reuse_delta: Rc<Cell<Point<Pixels>>>,
         }
         impl Render for Host {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let mut leaf_style = StyleRefinement::default();
                 leaf_style.size.width = Some(self.width.into());
                 leaf_style.size.height = Some(px(100.0).into());
@@ -977,13 +845,14 @@ mod tests {
             renders: Rc<Cell<usize>>,
         }
         impl Render for InnerLeaf {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 self.renders.set(self.renders.get() + 1);
-                div()
-                    .w(px(40.0))
-                    .h(px(20.0))
-                    .bg(crate::blue())
-                    .child(crate::canvas(
+                div().w(px(40.0)).h(px(20.0)).bg(crate::blue()).child(
+                    crate::canvas(
                         |_, _, _| {},
                         |bounds, _, window, _| {
                             window.paint_underline(
@@ -1008,18 +877,22 @@ mod tests {
                                     crate::size(crate::DevicePixels(8), crate::DevicePixels(8)),
                                 ),
                             };
-                            window.next_frame.scene.insert_primitive(crate::MonochromeSprite {
-                                order: 0,
-                                pad: 0,
-                                bounds: bounds.scale(scale),
-                                content_mask: window.content_mask().scale(scale),
-                                color: crate::white(),
-                                tile,
-                                transformation: crate::TransformationMatrix::unit(),
-                            });
+                            window
+                                .next_frame
+                                .scene
+                                .insert_primitive(crate::MonochromeSprite {
+                                    order: 0,
+                                    animation: crate::SpriteAnimationId::NONE,
+                                    bounds: bounds.scale(scale),
+                                    content_mask: window.content_mask().scale(scale),
+                                    color: crate::white(),
+                                    tile,
+                                    transformation: crate::TransformationMatrix::unit(),
+                                });
                         },
                     )
-                    .size_full())
+                    .size_full(),
+                )
             }
         }
 
@@ -1028,7 +901,11 @@ mod tests {
             inner: Entity<InnerLeaf>,
         }
         impl Render for OuterCached {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 self.renders.set(self.renders.get() + 1);
                 let mut inner_style = StyleRefinement::default();
                 inner_style.size.width = Some(px(40.0).into());
@@ -1052,9 +929,11 @@ mod tests {
                         inset: false,
                     }])
                     .child(
-                        div()
-                            .opacity(0.5)
-                            .child(AnyView::from(self.inner.clone()).cached(inner_style).isolated()),
+                        div().opacity(0.5).child(
+                            AnyView::from(self.inner.clone())
+                                .cached(inner_style)
+                                .isolated(),
+                        ),
                     )
             }
         }
@@ -1065,21 +944,26 @@ mod tests {
             offset_x: Pixels,
         }
         impl Render for OpacityHost {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let mut cached_style = StyleRefinement::default();
                 cached_style.size.width = Some(px(100.0).into());
                 cached_style.size.height = Some(px(60.0).into());
-                div()
-                    .w(px(200.0))
-                    .h(px(200.0))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(self.offset_x)
-                            .top(px(0.0))
-                            .opacity(self.opacity)
-                            .child(AnyView::from(self.cached.clone()).cached(cached_style).isolated()),
-                    )
+                div().w(px(200.0)).h(px(200.0)).child(
+                    div()
+                        .absolute()
+                        .left(self.offset_x)
+                        .top(px(0.0))
+                        .opacity(self.opacity)
+                        .child(
+                            AnyView::from(self.cached.clone())
+                                .cached(cached_style)
+                                .isolated(),
+                        ),
+                )
             }
         }
 
@@ -1144,10 +1028,7 @@ mod tests {
                         .monochrome_sprites
                         .first()
                         .expect("expected inner monochrome sprite");
-                    let underline = scene
-                        .underlines
-                        .first()
-                        .expect("expected inner underline");
+                    let underline = scene.underlines.first().expect("expected inner underline");
                     (
                         red_quad.background.as_solid().unwrap().a,
                         border_quad.border_color.a,
@@ -1179,7 +1060,10 @@ mod tests {
         assert_eq!(outer_cached_renders.get(), 1);
         assert_eq!(inner_cached_renders.get(), 1);
         assert!(
-            cache_events.borrow().iter().all(|(_, reason)| reason.is_none()),
+            cache_events
+                .borrow()
+                .iter()
+                .all(|(_, reason)| reason.is_none()),
             "expected zero cache misses on 0.0 -> 1.0, got {:?}",
             cache_events.borrow()
         );
@@ -1202,7 +1086,10 @@ mod tests {
         assert_eq!(outer_cached_renders.get(), 1);
         assert_eq!(inner_cached_renders.get(), 1);
         assert!(
-            cache_events.borrow().iter().all(|(_, reason)| reason.is_none()),
+            cache_events
+                .borrow()
+                .iter()
+                .all(|(_, reason)| reason.is_none()),
             "expected zero cache misses on 1.0 -> 0.4, got {:?}",
             cache_events.borrow()
         );
@@ -1225,7 +1112,10 @@ mod tests {
         assert_eq!(outer_cached_renders.get(), 1);
         assert_eq!(inner_cached_renders.get(), 1);
         assert!(
-            cache_events.borrow().iter().all(|(_, reason)| reason.is_none()),
+            cache_events
+                .borrow()
+                .iter()
+                .all(|(_, reason)| reason.is_none()),
             "expected zero cache misses on 0.4 -> 0.0, got {:?}",
             cache_events.borrow()
         );

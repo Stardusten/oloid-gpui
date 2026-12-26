@@ -88,7 +88,7 @@ struct TimerEntry {
 
 impl PartialEq for TimerEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.due == other.due && self.seq == other.seq
+        self.cmp(other).is_eq()
     }
 }
 
@@ -104,10 +104,12 @@ impl Ord for TimerEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // Reversed so that the entry with the earliest due time (breaking ties
         // by insertion order) is at the top of the max-heap.
-        other
-            .due
-            .cmp(&self.due)
-            .then_with(|| other.seq.cmp(&self.seq))
+        let Self {
+            due,
+            seq,
+            runnable: _,
+        } = self;
+        other.due.cmp(due).then_with(|| other.seq.cmp(seq))
     }
 }
 
@@ -218,12 +220,16 @@ impl ThreadedDispatcher {
     /// considered idle. Must be called on the thread that created this
     /// dispatcher.
     pub fn run_until_idle(&self) {
+        self.run_until_idle_with(|| self.drain_main_queue());
+    }
+
+    pub(crate) fn run_until_idle_with(&self, mut run_turn: impl FnMut() -> bool) {
         assert!(
             self.is_main_thread(),
             "run_until_idle must be called on the threaded dispatcher's main thread"
         );
         loop {
-            if self.drain_main_queue() {
+            if run_turn() {
                 continue;
             }
 
@@ -268,36 +274,20 @@ impl ThreadedDispatcher {
     /// drains — deferred work that re-queues itself (idle sweeps, pollers)
     /// must not extend a benchmark's measured interval past the completion it
     /// awaits.
-    #[cfg(any(test, feature = "bench"))]
-    pub(crate) fn run_until<R>(&self, mut ready: impl FnMut() -> Option<R>) -> R {
-        assert!(
-            self.is_main_thread(),
-            "run_until must be called on the threaded dispatcher's main thread"
-        );
-        loop {
-            if let Some(result) = ready() {
-                return result;
-            }
-            if self.run_one_main_task() {
-                continue;
-            }
-
-            let mut inflight = self.idle.inflight.lock();
-            if self.main_queue_has_work() {
-                continue;
-            }
-            self.idle.condvar.wait(&mut inflight);
-        }
+    #[cfg(test)]
+    pub(crate) fn run_until<R>(&self, ready: impl FnMut() -> Option<R>) -> R {
+        self.run_until_with_frames(ready, || false)
     }
 
     /// Runs at most one queued main-thread task, returning whether one ran.
     ///
-    /// [`Self::run_until`] steps tasks one at a time so it can observe
-    /// readiness between them: a task that perpetually re-queues itself (like
-    /// an idle-time sweep) would otherwise keep [`Self::drain_main_queue`]
-    /// looping past the completion the caller is waiting for.
-    #[cfg(any(test, feature = "bench"))]
+    /// Stepping tasks individually lets callers check completion between polls
+    /// even when work continually re-queues itself.
     fn run_one_main_task(&self) -> bool {
+        assert!(
+            self.is_main_thread(),
+            "main tasks must run on the main thread"
+        );
         let runnable = self.main_receiver.lock().try_pop();
         match runnable {
             Ok(Some(runnable)) => {
@@ -312,11 +302,21 @@ impl ThreadedDispatcher {
         }
     }
 
-    /// Runs the main-thread tasks that were queued when the call began,
-    /// returning whether any ran. Tasks dispatched while running (e.g. a task
-    /// re-queuing itself after yielding) are left for the next call, as on
-    /// the platform run loops.
+    /// Runs up to the initial queue length of main-thread tasks.
+    ///
+    /// Returns whether any ran. This snapshots the count, not task identities:
+    /// newly dispatched higher-priority tasks can overtake the original tasks.
     pub fn run_ready_main_tasks(&self) -> bool {
+        self.run_ready_main_tasks_with(|| true, || {})
+    }
+
+    /// Runs a count-bounded ready turn, checking `should_continue` before every poll.
+    /// Calls `after_poll` after each runnable returns, outside the queue lock.
+    pub(crate) fn run_ready_main_tasks_with(
+        &self,
+        mut should_continue: impl FnMut() -> bool,
+        mut after_poll: impl FnMut(),
+    ) -> bool {
         assert!(
             self.is_main_thread(),
             "run_ready_main_tasks must be called on the threaded dispatcher's main thread"
@@ -324,20 +324,46 @@ impl ThreadedDispatcher {
         let pending = self.main_receiver.lock().len();
         let mut ran_any = false;
         for _ in 0..pending {
-            let runnable = self.main_receiver.lock().try_pop();
-            match runnable {
-                Ok(Some(runnable)) => {
-                    let location = runnable.metadata().location;
-                    let spawned = runnable.metadata().spawned;
-                    profiler::update_running_task(spawned, location);
-                    runnable.run();
-                    profiler::save_task_timing();
-                    ran_any = true;
-                }
-                Ok(None) | Err(_) => break,
+            if !should_continue() || !self.run_one_main_task() {
+                break;
             }
+            ran_any = true;
+            after_poll();
         }
         ran_any
+    }
+
+    #[cfg(any(test, feature = "bench-support"))]
+    pub(crate) fn run_until_with_frames<R>(
+        &self,
+        mut ready: impl FnMut() -> Option<R>,
+        mut dispatch_frames: impl FnMut() -> bool,
+    ) -> R {
+        assert!(
+            self.is_main_thread(),
+            "main tasks must run on the main thread"
+        );
+        loop {
+            if let Some(result) = ready() {
+                return result;
+            }
+            let ran_task = self.run_one_main_task();
+            // A completion poll must not pull an unrelated animation frame
+            // into the measured operation.
+            if let Some(result) = ready() {
+                return result;
+            }
+            let dispatched_frames = dispatch_frames();
+            if ran_task || dispatched_frames {
+                continue;
+            }
+
+            let mut inflight = self.idle.inflight.lock();
+            if self.main_queue_has_work() {
+                continue;
+            }
+            self.idle.condvar.wait(&mut inflight);
+        }
     }
 
     /// Cancels all pending timers so timers armed by one workload can't fire
@@ -373,7 +399,7 @@ impl ThreadedDispatcher {
     /// Whether no main-thread work is queued, no background or timer
     /// runnables are queued or running, and no armed timer is due. Timers
     /// that aren't due yet are ignored, as in [`Self::run_until_idle`].
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn is_idle(&self) -> bool {
         !self.main_queue_has_work() && !self.has_due_timer() && *self.idle.inflight.lock() == 0
     }
@@ -468,7 +494,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{BackgroundExecutor, ForegroundExecutor};
+    use crate::ForegroundExecutor;
 
     #[test]
     fn is_idle_tracks_queued_work_but_ignores_undue_timers() {
@@ -481,11 +507,8 @@ mod tests {
         dispatcher.run_until_idle();
         assert!(dispatcher.is_idle());
 
-        let background = BackgroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
         let timer = background.timer(Duration::from_secs(60));
-        // The timer future's initial poll runs on a worker thread; wait for
-        // it so only the armed, not-yet-due timer remains.
-        dispatcher.run_until_idle();
         assert!(
             dispatcher.is_idle(),
             "a timer that is not due yet should not count as pending work"
@@ -499,13 +522,16 @@ mod tests {
     #[test]
     fn run_ready_main_tasks_does_not_wait_for_background_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
+        // The background task hands off only once the test releases it, so the
+        // handoff is still pending while `run_ready_main_tasks` runs.
+        let (release, released) = std::sync::mpsc::channel::<()>();
         background
             .spawn(async move {
-                thread::sleep(Duration::from_millis(10));
+                released.recv().ok();
                 sender.send(()).ok();
             })
             .detach();
@@ -524,6 +550,7 @@ mod tests {
         assert!(dispatcher.run_ready_main_tasks());
         assert!(!completed.load(Ordering::SeqCst));
 
+        release.send(()).unwrap();
         dispatcher.run_until_idle();
         assert!(completed.load(Ordering::SeqCst));
     }
@@ -531,13 +558,16 @@ mod tests {
     #[test]
     fn run_until_idle_completes_background_to_main_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
+        // The background task hands off only once the foreground task is
+        // waiting for it, so `run_until_idle` has to wait for the handoff.
+        let (release, released) = std::sync::mpsc::channel::<()>();
         background
             .spawn(async move {
-                thread::sleep(Duration::from_millis(10));
+                released.recv().ok();
                 sender.send(()).ok();
             })
             .detach();
@@ -547,6 +577,7 @@ mod tests {
             .spawn({
                 let completed = completed.clone();
                 async move {
+                    release.send(()).ok();
                     receiver.await.ok();
                     completed.store(true, Ordering::SeqCst);
                 }
@@ -562,8 +593,11 @@ mod tests {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
         let foreground = ForegroundExecutor::new(dispatcher.clone());
         let (sender, receiver) = futures::channel::oneshot::channel();
+        // The external thread wakes the task only once it is waiting, so
+        // `run_until` has to wait for a wake it doesn't track.
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let sender_thread = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(10));
+            released.recv().ok();
             sender
                 .send(())
                 .expect("foreground receiver should remain alive");
@@ -574,6 +608,7 @@ mod tests {
             .spawn({
                 let completed = completed.clone();
                 async move {
+                    release.send(()).ok();
                     receiver
                         .await
                         .expect("external sender should deliver its wake");
@@ -672,31 +707,26 @@ mod tests {
     #[test]
     fn timers_fire_in_real_time() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher);
+        let background = ForegroundExecutor::new(dispatcher).background_executor();
 
-        let fired = Arc::new(AtomicBool::new(false));
+        let (fired, fired_receiver) = std::sync::mpsc::channel();
         let timer = background.timer(Duration::from_millis(10));
         background
-            .spawn({
-                let fired = fired.clone();
-                async move {
-                    timer.await;
-                    fired.store(true, Ordering::SeqCst);
-                }
+            .spawn(async move {
+                timer.await;
+                fired.send(()).ok();
             })
             .detach();
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !fired.load(Ordering::SeqCst) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(fired.load(Ordering::SeqCst));
+        fired_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the timer should fire");
     }
 
     #[test]
     fn cancel_pending_timers_wakes_waiters_without_waiting_for_deadline() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = BackgroundExecutor::new(dispatcher.clone());
+        let background = ForegroundExecutor::new(dispatcher.clone()).background_executor();
 
         let fired = Arc::new(AtomicBool::new(false));
         let timer = background.timer(Duration::from_secs(10));

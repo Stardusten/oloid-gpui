@@ -6,7 +6,6 @@ use crate::{
     Window, WindowBounds, WindowHandle, WindowOptions, app::GpuiMode,
 };
 use anyhow::anyhow;
-use image::RgbaImage;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A test context that uses native rendering instead of mocked rendering.
@@ -16,7 +15,8 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// `VisualTestAppContext` uses the native platform to produce actual rendered output.
 ///
 /// Windows created through this context are positioned off-screen (at coordinates like -10000, -10000)
-/// so they are invisible to the user but still fully rendered by the platform renderer.
+/// so they are invisible to the user. Screenshots come from GPUI's own render through
+/// [`Window::render_to_image`], not from the compositor, so they don't need the window on screen.
 #[derive(Clone)]
 pub struct VisualTestAppContext {
     /// The underlying app cell
@@ -64,14 +64,14 @@ impl VisualTestAppContext {
 
         // Get the dispatcher and executors from the platform
         let dispatcher = platform.dispatcher().clone();
-        let background_executor = platform.background_executor();
         let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 
         let http_client = http_client::FakeHttpClient::with_404_response();
 
-        let mut app = App::new_app(platform.clone(), asset_source, http_client);
+        let app = App::new_app(platform.clone(), asset_source, http_client);
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -86,8 +86,9 @@ impl VisualTestAppContext {
 
     /// Opens a window positioned off-screen for invisible rendering.
     ///
-    /// The window is positioned at (-10000, -10000) so it's not visible on any display,
-    /// but it is still fully rendered by the platform renderer.
+    /// The window is positioned at (-10000, -10000) so it's not visible on any display.
+    /// [`Self::capture_screenshot`] still captures it, since it renders the window's scene
+    /// to a texture.
     ///
     /// # Arguments
     /// * `size` - The size of the window to create
@@ -105,7 +106,7 @@ impl VisualTestAppContext {
         };
 
         let mut cx = self.app.borrow_mut();
-        cx.open_window(
+        cx.open_window_sync(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: false,
@@ -123,11 +124,6 @@ impl VisualTestAppContext {
     ) -> Result<WindowHandle<V>> {
         use crate::{px, size};
         self.open_offscreen_window(size(px(1280.0), px(800.0)), build_root)
-    }
-
-    /// Returns whether screen capture is supported on this platform.
-    pub fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
     }
 
     /// Returns the text system used by this context.
@@ -221,8 +217,9 @@ impl VisualTestAppContext {
     ///
     /// Keystrokes are specified as a space-separated string, e.g., "cmd-p escape".
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
+        let os = self.app.borrow().platform_info().os;
         for keystroke_text in keystrokes.split_whitespace() {
-            let keystroke = Keystroke::parse(keystroke_text)
+            let keystroke = Keystroke::parse_with_os(keystroke_text, os)
                 .unwrap_or_else(|_| panic!("Invalid keystroke: {}", keystroke_text));
             self.dispatch_keystroke(window, keystroke);
         }
@@ -379,7 +376,7 @@ impl VisualTestAppContext {
     /// This renders the scene to a GPU texture and reads the pixels directly,
     /// which does not require the window to be visible on screen.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
         self.update_window(window, |_, window, _cx| window.render_to_image())?
     }
 
