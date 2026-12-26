@@ -256,12 +256,33 @@ pub(crate) unsafe fn platform_input_from_native(
                 })
             }),
             NSEventType::NSScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
+                let raw_phase = native_event.phase();
+                let raw_momentum_phase = native_event.momentumPhase();
+                let momentum_phase = match raw_momentum_phase {
+                    NSEventPhase::NSEventPhaseMayBegin | NSEventPhase::NSEventPhaseBegan => {
+                        Some(TouchPhase::Started)
+                    }
+                    NSEventPhase::NSEventPhaseChanged | NSEventPhase::NSEventPhaseStationary => {
+                        Some(TouchPhase::Moved)
+                    }
+                    NSEventPhase::NSEventPhaseEnded => Some(TouchPhase::Ended),
+                    NSEventPhase::NSEventPhaseCancelled => Some(TouchPhase::Cancelled),
+                    _ => None,
+                };
+                let phase = match raw_phase {
                     NSEventPhase::NSEventPhaseMayBegin | NSEventPhase::NSEventPhaseBegan => {
                         TouchPhase::Started
                     }
+                    NSEventPhase::NSEventPhaseChanged | NSEventPhase::NSEventPhaseStationary => {
+                        TouchPhase::Moved
+                    }
                     NSEventPhase::NSEventPhaseEnded => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
+                    NSEventPhase::NSEventPhaseCancelled => TouchPhase::Cancelled,
+                    _ => match momentum_phase {
+                        Some(TouchPhase::Ended) => TouchPhase::Ended,
+                        Some(TouchPhase::Cancelled) => TouchPhase::Cancelled,
+                        _ => TouchPhase::Moved,
+                    },
                 };
 
                 let raw_data = point(
@@ -282,6 +303,7 @@ pub(crate) unsafe fn platform_input_from_native(
                     ),
                     delta,
                     touch_phase: phase,
+                    momentum_phase,
                     modifiers: read_modifiers(native_event),
                 })
             }),

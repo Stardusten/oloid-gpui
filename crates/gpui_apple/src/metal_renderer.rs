@@ -22,10 +22,19 @@ use foreign_types::{ForeignType, ForeignTypeRef};
 use metal::{
     CAMetalLayer, CommandQueue, MTLGPUFamily, MTLPixelFormat, MTLResourceOptions, NSRange,
 };
-use objc::{self, msg_send, sel, sel_impl};
+use objc::{self, msg_send, rc::autoreleasepool, sel, sel_impl};
 use parking_lot::Mutex;
 
-use std::{cell::Cell, ffi::c_void, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 // Exported to metal
 pub(crate) type PointF = gpui::Point<f32>;
@@ -40,6 +49,120 @@ const PATH_SAMPLE_COUNT: u32 = 4;
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+/// Skip display-link steps at two outstanding async presents, below the layer's
+/// maximumDrawableCount of three. A missed compositor vsync deadline or a burst
+/// of submits could otherwise exhaust the pool and block the main thread in
+/// `next_drawable()`.
+const MAX_IN_FLIGHT_PRESENTS: usize = 2;
+/// Expire only the affected submission if its handler fails to fire (e.g. after
+/// display reconfiguration).
+const PRESENT_STALE_TIMEOUT: Duration = Duration::from_millis(120);
+
+fn perf_jank_threshold_ms() -> f64 {
+    static THRESHOLD_MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *THRESHOLD_MS.get_or_init(|| match std::env::var("OLOID_PERF").as_deref() {
+        Ok("1") | Ok("true") | Ok("TRUE") => 16.0,
+        _ => 32.0,
+    })
+}
+
+#[derive(Default)]
+struct InFlightPresents {
+    next_id: u64,
+    entries: Vec<(u64, Instant)>,
+}
+
+impl InFlightPresents {
+    fn count(&mut self, now: Instant) -> usize {
+        self.evict_stale(now);
+        self.entries.len()
+    }
+
+    fn is_saturated(&mut self, now: Instant) -> bool {
+        self.count(now) >= MAX_IN_FLIGHT_PRESENTS
+    }
+
+    fn submit(&mut self, now: Instant) -> u64 {
+        self.evict_stale(now);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.push((id, now));
+        id
+    }
+
+    fn retire(&mut self, id: u64) -> bool {
+        let Some(index) = self.entries.iter().position(|&(pending, _)| pending == id) else {
+            return false;
+        };
+        self.entries.swap_remove(index);
+        true
+    }
+
+    fn evict_stale(&mut self, now: Instant) {
+        self.entries
+            .retain(|&(_, submitted_at)| now.duration_since(submitted_at) < PRESENT_STALE_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+mod in_flight_present_tests {
+    use super::*;
+
+    #[test]
+    fn saturates_at_two_and_recovers_on_retire() {
+        let now = Instant::now();
+        let mut presents = InFlightPresents::default();
+        assert!(!presents.is_saturated(now));
+        let first = presents.submit(now);
+        assert_eq!(presents.count(now), 1);
+        assert!(!presents.is_saturated(now));
+        let second = presents.submit(now);
+        assert_eq!(presents.count(now), 2);
+        assert!(presents.is_saturated(now));
+
+        assert!(presents.retire(second));
+        assert!(!presents.retire(second));
+        assert_eq!(presents.count(now), 1);
+        assert!(!presents.is_saturated(now));
+        assert!(presents.retire(first));
+        assert_eq!(presents.count(now), 0);
+    }
+
+    #[test]
+    fn late_handler_cannot_retire_a_newer_submission() {
+        let start = Instant::now();
+        let mut presents = InFlightPresents::default();
+        let stale = presents.submit(start);
+        let now = start + PRESENT_STALE_TIMEOUT;
+        let current = presents.submit(now);
+
+        assert_ne!(stale, current);
+        assert!(!presents.retire(stale));
+        assert_eq!(presents.count(now), 1);
+        assert!(presents.retire(current));
+    }
+
+    #[test]
+    fn missing_handler_expires_while_healthy_submissions_keep_arriving() {
+        let start = Instant::now();
+        let mut presents = InFlightPresents::default();
+        presents.submit(start);
+        for elapsed_ms in [30, 60, 90] {
+            let now = start + Duration::from_millis(elapsed_ms);
+            let healthy = presents.submit(now);
+            assert!(presents.is_saturated(now));
+            assert!(presents.retire(healthy));
+            assert_eq!(presents.count(now), 1);
+        }
+
+        let healthy = presents.submit(start + Duration::from_millis(110));
+        let now = start + PRESENT_STALE_TIMEOUT;
+        assert!(!presents.is_saturated(now));
+        assert_eq!(presents.count(now), 1);
+        assert!(presents.retire(healthy));
+        assert_eq!(presents.count(now), 0);
+    }
+}
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -138,6 +261,12 @@ pub struct MetalRenderer {
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "test-support"))]
     headless_render_target: Option<metal::Texture>,
+    /// CPU-readable render target reused across `render_scene_to_pixels` calls.
+    readback_target: Option<metal::Texture>,
+    /// Format of every render target and pipeline output.
+    pixel_format: MTLPixelFormat,
+    in_flight_presents: Arc<Mutex<InFlightPresents>>,
+    present_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[repr(C)]
@@ -173,17 +302,28 @@ impl MetalRenderer {
             ];
         }
 
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
+        Self::new_internal(
+            device,
+            Some(layer),
+            !transparent,
+            instance_buffer_pool,
+            MTLPixelFormat::BGRA8Unorm,
+        )
     }
 
     /// Creates a new headless MetalRenderer for offscreen rendering without a window.
     ///
     /// This renderer can render scenes to images without requiring a CAMetalLayer,
-    /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Self {
+    /// window, or AppKit. Use `render_scene_to_pixels()` to render scenes.
+    ///
+    /// `pixel_format` is the format of the produced pixels: `BGRA8Unorm` or
+    /// `RGBA8Unorm`. Rendering in the consumer's format avoids a CPU swizzle.
+    pub fn new_headless(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        pixel_format: MTLPixelFormat,
+    ) -> Self {
         let device = Self::create_device();
-        Self::new_internal(device, None, true, instance_buffer_pool)
+        Self::new_internal(device, None, true, instance_buffer_pool, pixel_format)
     }
 
     fn create_device() -> metal::Device {
@@ -213,6 +353,7 @@ impl MetalRenderer {
         layer: Option<metal::MetalLayer>,
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        pixel_format: MTLPixelFormat,
     ) -> Self {
         #[cfg(feature = "runtime_shaders")]
         let library = device
@@ -264,7 +405,7 @@ impl MetalRenderer {
             "paths_rasterization",
             "path_rasterization_vertex",
             "path_rasterization_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
             PATH_SAMPLE_COUNT,
         );
         let path_sprites_pipeline_state = build_path_sprite_pipeline_state(
@@ -273,7 +414,7 @@ impl MetalRenderer {
             "path_sprites",
             "path_sprite_vertex",
             "path_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
         );
         let shadows_pipeline_state = build_pipeline_state(
             &device,
@@ -281,7 +422,7 @@ impl MetalRenderer {
             "shadows",
             "shadow_vertex",
             "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
         );
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -289,7 +430,7 @@ impl MetalRenderer {
             "quads",
             "quad_vertex",
             "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
         );
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -297,7 +438,7 @@ impl MetalRenderer {
             "underlines",
             "underline_vertex",
             "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
         );
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -305,7 +446,7 @@ impl MetalRenderer {
             "monochrome_sprites",
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
         );
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -313,7 +454,7 @@ impl MetalRenderer {
             "polychrome_sprites",
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
         );
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -321,7 +462,7 @@ impl MetalRenderer {
             "surfaces",
             "surface_vertex",
             "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
+            pixel_format,
         );
 
         let command_queue = device.new_command_queue();
@@ -354,7 +495,24 @@ impl MetalRenderer {
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "test-support"))]
             headless_render_target: None,
+            readback_target: None,
+            pixel_format,
+            in_flight_presents: Arc::new(Mutex::new(InFlightPresents::default())),
+            present_wake: None,
         }
+    }
+
+    pub fn set_present_wake(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.present_wake = hook;
+    }
+
+    pub fn in_flight_presents(&self) -> usize {
+        self.in_flight_presents.lock().count(Instant::now())
+    }
+
+    pub fn is_present_saturated(&self) -> bool {
+        let saturated = self.in_flight_presents.lock().is_saturated(Instant::now());
+        saturated && !self.presents_with_transaction
     }
 
     pub fn layer(&self) -> Option<&metal::MetalLayerRef> {
@@ -408,7 +566,7 @@ impl MetalRenderer {
         let texture_descriptor = metal::TextureDescriptor::new();
         texture_descriptor.set_width(size.width.0 as u64);
         texture_descriptor.set_height(size.height.0 as u64);
-        texture_descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
+        texture_descriptor.set_pixel_format(self.pixel_format);
         texture_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
         texture_descriptor
             .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
@@ -445,6 +603,11 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        // Don't retain drawables until the embedded host's outer pump pool drains.
+        autoreleasepool(|| self.draw_inner(scene));
+    }
+
+    fn draw_inner(&mut self, scene: &Scene) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -459,6 +622,7 @@ impl MetalRenderer {
             (viewport_size.width.ceil() as i32).into(),
             (viewport_size.height.ceil() as i32).into(),
         );
+        let t0 = Instant::now();
         let drawable = if let Some(drawable) = layer.next_drawable() {
             drawable
         } else {
@@ -468,6 +632,7 @@ impl MetalRenderer {
             );
             return;
         };
+        let t1 = Instant::now();
 
         let command_buffer = match self.render_frame(scene, drawable.texture(), viewport_size) {
             Ok(command_buffer) => command_buffer,
@@ -476,14 +641,40 @@ impl MetalRenderer {
                 return;
             }
         };
+        let t2 = Instant::now();
 
         if self.presents_with_transaction {
             command_buffer.commit();
             command_buffer.wait_until_scheduled();
             drawable.present();
         } else {
+            let in_flight = self.in_flight_presents.clone();
+            let id = in_flight.lock().submit(Instant::now());
+            // Bind this submission to the current subscription, without keeping
+            // its wake hook (and dispatch source) alive after teardown.
+            let wake = self.present_wake.as_ref().map(Arc::downgrade);
+            let block = ConcreteBlock::new(move |_drawable: &metal::DrawableRef| {
+                let retired = in_flight.lock().retire(id);
+                if retired && let Some(hook) = wake.as_ref().and_then(|hook| hook.upgrade()) {
+                    hook();
+                }
+            });
+            let block = block.copy();
+            drawable.add_presented_handler(&block);
             command_buffer.present_drawable(drawable);
             command_buffer.commit();
+        }
+        let t3 = Instant::now();
+        let tot_ms = (t3 - t0).as_secs_f64() * 1000.0;
+        if tot_ms >= perf_jank_threshold_ms() {
+            log::warn!(
+                "perf_jank bucket=metal tot={:.1}ms next={:.1}ms enc={:.1}ms sub={:.1}ms tx={}",
+                tot_ms,
+                (t1 - t0).as_secs_f64() * 1000.0,
+                (t2 - t1).as_secs_f64() * 1000.0,
+                (t3 - t2).as_secs_f64() * 1000.0,
+                self.presents_with_transaction,
+            );
         }
     }
 
@@ -648,6 +839,78 @@ impl MetalRenderer {
         Ok(())
     }
 
+    /// Renders a scene offscreen and copies the result into `pixels` as
+    /// tightly packed rows in the renderer's pixel format, reusing the render
+    /// target between frames. `pixels` must be `width * height * 4` bytes.
+    ///
+    /// This is the presentation path for hosts that display frames themselves,
+    /// such as a terminal, rather than through a `CAMetalLayer`.
+    pub fn render_scene_to_pixels(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        pixels: &mut [u8],
+    ) -> Result<()> {
+        if size.width.0 <= 0 || size.height.0 <= 0 {
+            anyhow::bail!("Invalid size for render_scene_to_pixels: {:?}", size);
+        }
+        let bytes_per_row = size.width.0 as usize * 4;
+        anyhow::ensure!(
+            pixels.len() == bytes_per_row * size.height.0 as usize,
+            "pixel buffer does not match {size:?}"
+        );
+
+        let needs_new_target = self.readback_target.as_ref().is_none_or(|texture| {
+            texture.width() != size.width.0 as u64 || texture.height() != size.height.0 as u64
+        });
+        if needs_new_target {
+            self.update_path_intermediate_textures(size);
+            let texture_descriptor = metal::TextureDescriptor::new();
+            texture_descriptor.set_width(size.width.0 as u64);
+            texture_descriptor.set_height(size.height.0 as u64);
+            texture_descriptor.set_pixel_format(self.pixel_format);
+            texture_descriptor.set_usage(
+                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
+            );
+            // Shared storage lets the CPU read the texture without a blit on
+            // unified memory. Discrete GPUs cannot share textures.
+            texture_descriptor.set_storage_mode(if self.is_unified_memory {
+                metal::MTLStorageMode::Shared
+            } else {
+                metal::MTLStorageMode::Managed
+            });
+            self.readback_target = Some(self.device.new_texture(&texture_descriptor));
+        }
+        let target_texture = self
+            .readback_target
+            .clone()
+            .context("readback target was just created")?;
+
+        let command_buffer = self.render_frame(scene, &target_texture, size)?;
+        if !self.is_unified_memory {
+            let blit = command_buffer.new_blit_command_encoder();
+            blit.synchronize_resource(&target_texture);
+            blit.end_encoding();
+        }
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+
+        target_texture.get_bytes(
+            pixels.as_mut_ptr() as *mut c_void,
+            bytes_per_row as u64,
+            metal::MTLRegion {
+                origin: metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                size: metal::MTLSize {
+                    width: size.width.0 as u64,
+                    height: size.height.0 as u64,
+                    depth: 1,
+                },
+            },
+            0,
+        );
+        Ok(())
+    }
+
     fn draw_primitives_to_texture(
         &mut self,
         scene: &Scene,
@@ -737,6 +1000,9 @@ impl MetalRenderer {
 
         command_encoder.end_encoding();
 
+        // Dynamic atlas updates use CPU replacement, so retain the newest
+        // submission as a fence until the GPU has finished sampling it.
+        self.sprite_atlas.track_submission(command_buffer);
         Ok(command_buffer.to_owned())
     }
 
@@ -1601,7 +1867,8 @@ pub struct MetalHeadlessRenderer {
 impl MetalHeadlessRenderer {
     pub fn new() -> Self {
         let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
-        let renderer = MetalRenderer::new_headless(instance_buffer_pool);
+        let renderer =
+            MetalRenderer::new_headless(instance_buffer_pool, MTLPixelFormat::BGRA8Unorm);
         Self { renderer }
     }
 }

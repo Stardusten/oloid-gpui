@@ -15,7 +15,10 @@ mod threaded_dispatcher;
 #[cfg(any(test, feature = "test-support"))]
 mod test;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 mod visual_test;
 
 #[cfg(all(
@@ -87,7 +90,10 @@ pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream}
 #[cfg(any(test, feature = "test-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 pub use visual_test::VisualTestPlatform;
 
 // TODO(jk): return an enum instead of a string
@@ -383,6 +389,8 @@ pub struct SystemNotification {
     pub title: SharedString,
     /// Additional text displayed below the title.
     pub body: SharedString,
+    /// Whether to request the default notification sound on macOS.
+    pub sound: bool,
     /// Buttons offered on the notification. Platforms that cannot display
     /// action buttons show the notification without them.
     pub actions: Vec<SystemNotificationAction>,
@@ -827,6 +835,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn capslock(&self) -> Capslock;
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler);
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler>;
+    /// Records that the current pointer gesture targeted editable text.
+    /// Mobile web platforms use this synchronous signal to open the software
+    /// keyboard while the browser's user gesture is still active.
+    fn request_text_input(&self) {}
     fn prompt(
         &self,
         level: PromptLevel,
@@ -862,6 +874,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
     fn schedule_frame(&self) {}
+    /// Whether at least one presentation is already pending. An unchanged
+    /// scene's keep-alive can be skipped without filling the queue; dirty
+    /// frames and explicit presentation requests do not use this hint.
+    fn has_pending_present(&self) -> bool {
+        false
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
@@ -928,6 +946,27 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn set_client_inset(&self, _inset: Pixels) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+
+    /// Returns the GPU context for this window's renderer.
+    /// The returned `Box` contains `(Arc<wgpu::Device>, Arc<wgpu::Queue>)`.
+    ///
+    /// Ported from gpui-ce
+    /// ([#39](https://github.com/gpui-ce/gpui-ce/commit/6d043b22e477)).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_context(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
+    /// Whether this window's GPU device has been lost (the platform renderer
+    /// recovers it on a subsequent draw). `None` when the backend cannot
+    /// know. Safe to call mid-recovery, unlike `gpu_context`.
+    ///
+    /// Ported from gpui-ce
+    /// ([#78](https://github.com/gpui-ce/gpui-ce/pull/78)).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn gpu_device_lost(&self) -> Option<bool> {
+        None
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
@@ -1329,6 +1368,18 @@ pub trait PlatformAtlas {
         key: &AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+
+    /// Replace a tile's pixels while retaining its atlas allocation when the size is unchanged.
+    fn update(
+        &self,
+        key: &AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<Option<AtlasTile>> {
+        self.remove(key);
+        self.get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(bytes)))))
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2267,11 +2318,11 @@ pub enum CursorStyle {
     ResizeUpDown,
 
     /// A resize cursor directing up-left and down-right
-    /// corresponds to the CSS cursor value `nesw-resize`
+    /// corresponds to the CSS cursor value `nwse-resize`
     ResizeUpLeftDownRight,
 
     /// A resize cursor directing up-right and down-left
-    /// corresponds to the CSS cursor value `nwse-resize`
+    /// corresponds to the CSS cursor value `nesw-resize`
     ResizeUpRightDownLeft,
 
     /// A cursor indicating that the item/column can be resized horizontally.

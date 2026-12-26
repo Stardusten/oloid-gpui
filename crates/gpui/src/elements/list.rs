@@ -9,9 +9,10 @@
 
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Edges, Element, EntityId,
-    FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
-    Overflow, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Style, StyleRefinement, Styled,
-    Window, point, px, size,
+    FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement,
+    Interactivity, IntoElement, Length, Overflow, Pixels, Point, ScrollDelta, ScrollLatch,
+    ScrollLatchAxes, ScrollLatchTarget, ScrollWheelEvent, Size, StatefulInteractiveElement, Style,
+    StyleRefinement, Styled, Window, point, px, size,
 };
 use collections::VecDeque;
 use refineable::Refineable as _;
@@ -30,6 +31,7 @@ pub fn list(
         render_item: Box::new(render_item),
         style: StyleRefinement::default(),
         sizing_behavior: ListSizingBehavior::default(),
+        interactivity: Interactivity::new(),
     }
 }
 
@@ -39,6 +41,7 @@ pub struct List {
     render_item: Box<RenderItemFn>,
     style: StyleRefinement,
     sizing_behavior: ListSizingBehavior,
+    interactivity: Interactivity,
 }
 
 impl List {
@@ -62,6 +65,10 @@ impl std::fmt::Debug for ListState {
 struct StateInner {
     last_layout_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
+    last_measured_width: Option<Pixels>,
+    last_max_item_width: Pixels,
+    offscreen_culling: bool,
+    last_frame_culled: bool,
     items: SumTree<ListItem>,
     logical_scroll_top: Option<ListOffset>,
     alignment: ListAlignment,
@@ -69,6 +76,7 @@ struct StateInner {
     reset: bool,
     #[allow(clippy::type_complexity)]
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
+    last_scroll_event: Option<(Range<usize>, bool, bool)>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
     pending_scroll: Option<PendingScroll>,
@@ -181,6 +189,12 @@ pub struct ListScrollEvent {
 
     /// Whether the list is currently in follow-tail mode (auto-scrolling to end).
     pub is_following_tail: bool,
+
+    /// Whether the list is scrolled to its top edge (within 1px).
+    pub at_top: bool,
+
+    /// Whether the list is scrolled to its bottom edge (within 1px).
+    pub at_bottom: bool,
 }
 
 /// The sizing behavior to apply during layout.
@@ -223,6 +237,11 @@ pub enum ListHorizontalSizingBehavior {
     Unconstrained,
 }
 
+/// The width rows get inside a list of `width` with `padding`.
+fn padded_width(width: Pixels, padding: &Edges<Pixels>) -> Pixels {
+    (width - padding.left - padding.right).max(px(0.))
+}
+
 struct LayoutItemsResponse {
     max_item_width: Pixels,
     scroll_top: ListOffset,
@@ -239,6 +258,7 @@ struct ItemLayout {
 pub struct ListPrepaintState {
     hitbox: Hitbox,
     layout: LayoutItemsResponse,
+    culled: bool,
 }
 
 #[derive(Clone)]
@@ -294,6 +314,8 @@ struct ListItemSummary {
     rendered_count: usize,
     unrendered_count: usize,
     height: Pixels,
+    /// The part of `height` that rows measured themselves, without the hints of the rest.
+    measured_height: Pixels,
     has_focus_handles: bool,
     has_unknown_height: bool,
 }
@@ -315,11 +337,16 @@ impl ListState {
         let this = Self(Rc::new(RefCell::new(StateInner {
             last_layout_bounds: None,
             last_padding: None,
+            last_measured_width: None,
+            last_max_item_width: px(0.),
+            offscreen_culling: false,
+            last_frame_culled: false,
             items: SumTree::default(),
             logical_scroll_top: None,
             alignment,
             overdraw,
             scroll_handler: None,
+            last_scroll_event: None,
             reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
@@ -328,6 +355,19 @@ impl ListState {
         })));
         this.splice(0..0, item_count);
         this
+    }
+
+    /// Enable or disable skipping `prepaint_items` and `paint` when a
+    /// [`ListSizingBehavior::Infer`] list lies completely outside the active
+    /// content mask.
+    pub fn set_offscreen_culling(&self, enabled: bool) {
+        self.0.borrow_mut().offscreen_culling = enabled;
+    }
+
+    /// Returns whether the most recent `prepaint` skipped item layout/painting
+    /// due to offscreen culling.
+    pub fn last_frame_culled(&self) -> bool {
+        self.0.borrow().last_frame_culled
     }
 
     /// Set the list to measure all items in the list in the first layout phase.
@@ -357,6 +397,7 @@ impl ListState {
             let state = &mut *self.0.borrow_mut();
             state.reset = true;
             state.measuring_behavior.reset();
+            state.last_measured_width = None;
             state.logical_scroll_top = None;
             state.pending_scroll = None;
             state.scrollbar_drag_start_height = None;
@@ -391,6 +432,7 @@ impl ListState {
         let mut tree = SumTree::default();
         tree.extend(new_items, ());
         state.items = tree;
+        state.last_measured_width = None;
     }
 
     /// Remeasure all items while preserving proportional scroll position.
@@ -472,6 +514,9 @@ impl ListState {
         };
         state.items = new_items;
         state.measuring_behavior.reset();
+        if !range.is_empty() {
+            state.last_measured_width = None;
+        }
     }
 
     /// The number of items in this list.
@@ -533,6 +578,9 @@ impl ListState {
         new_items.append(old_items.suffix(), ());
         drop(old_items);
         state.items = new_items;
+        if !old_range.is_empty() || spliced_count > 0 {
+            state.last_measured_width = None;
+        }
 
         if let Some(ListOffset {
             item_ix,
@@ -656,7 +704,13 @@ impl ListState {
         )
     }
 
-    /// Scroll the list to the given offset
+    /// Scroll the list to the given offset.
+    ///
+    /// A negative `offset_in_item` anchors the viewport top *above* the item:
+    /// the item's top edge ends up `-offset_in_item` pixels below the viewport
+    /// top. The next layout resolves the offset against real item heights by
+    /// walking upward, so a caller can keep an item at a fixed on-screen
+    /// position while items of unknown height are spliced in above it.
     pub fn scroll_to(&self, mut scroll_top: ListOffset) {
         let state = &mut *self.0.borrow_mut();
         let item_count = state.items.summary().count;
@@ -682,28 +736,35 @@ impl ListState {
             .last_layout_bounds
             .map_or(px(0.), |bounds| bounds.size.height);
         let padding = state.last_padding.unwrap_or_default();
+        let mut changed = false;
 
-        if ix <= scroll_top.item_ix {
+        if ix < scroll_top.item_ix
+            || (ix == scroll_top.item_ix && scroll_top.offset_in_item > px(0.))
+        {
             scroll_top.item_ix = ix;
             scroll_top.offset_in_item = px(0.);
-        } else {
+            changed = true;
+        } else if ix > scroll_top.item_ix {
             let mut cursor = state.items.cursor::<ListItemSummary>(());
             cursor.seek(&Count(ix + 1), Bias::Right);
             let bottom = cursor.start().height + padding.top;
             let goal_top = px(0.).max(bottom - height + padding.bottom);
+            let current_top = state.scroll_top(&scroll_top);
 
-            cursor.seek(&Height(goal_top), Bias::Left);
-            let start_ix = cursor.start().count;
-            let start_item_top = cursor.start().height;
-
-            if start_ix >= scroll_top.item_ix {
+            if goal_top > current_top {
+                cursor.seek(&Height(goal_top), Bias::Left);
+                let start_ix = cursor.start().count;
+                let start_item_top = cursor.start().height;
                 scroll_top.item_ix = start_ix;
                 scroll_top.offset_in_item = goal_top - start_item_top;
+                changed = true;
             }
         }
 
-        state.rebase_pending_scroll(scroll_top);
-        state.logical_scroll_top = Some(scroll_top);
+        if changed {
+            state.rebase_pending_scroll(scroll_top);
+            state.logical_scroll_top = Some(scroll_top);
+        }
     }
 
     /// Get the bounds for the given item in window coordinates, if it's
@@ -793,6 +854,35 @@ impl ListState {
         let offset = summary.height + logical_scroll_top.offset_in_item;
 
         Point::new(px(0.), -offset)
+    }
+
+    /// How far the list can scroll and how far it has, for a scrollbar, with rows that
+    /// are not measured yet taken to be as tall as the average measured row rather than as
+    /// tall as their size hint. A hint is one guess for every row; a list of tall rows
+    /// with a short hint would otherwise draw a thumb several times too long, and move it as
+    /// rows come into view. `None` until a row is measured. Both values are zero or positive;
+    /// `offset` is how far the content has moved up.
+    pub fn averaged_scroll_extent(&self) -> Option<(Pixels, Pixels)> {
+        let state = self.0.borrow();
+        let summary = state.items.summary();
+        if summary.rendered_count == 0 {
+            return None;
+        }
+        let average = summary.measured_height / summary.rendered_count as f32;
+        let total = summary.measured_height + average * summary.unrendered_count as f32;
+        let viewport = state.last_layout_bounds.unwrap_or_default().size.height;
+        let max = (total - viewport).max(px(0.));
+        let offset = if state.logical_scroll_top.is_none()
+            && state.alignment == ListAlignment::Bottom
+        {
+            max
+        } else {
+            let top = state.logical_scroll_top();
+            let mut cursor = state.items.cursor::<ListItemSummary>(());
+            let before: ListItemSummary = cursor.summary(&Count(top.item_ix), Bias::Right);
+            before.measured_height + average * before.unrendered_count as f32 + top.offset_in_item
+        };
+        Some((max, offset.min(max)))
     }
 
     /// Return the bounds of the viewport in pixels.
@@ -903,53 +993,75 @@ impl StateInner {
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> bool {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
         if self.reset {
-            return;
+            return false;
         }
 
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let old_scroll_top = self
+            .scroll_top(&self.logical_scroll_top())
+            .clamp(px(0.), scroll_max);
         let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
             .max(px(0.))
             .min(scroll_max);
-
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
-            self.pending_scroll = None;
-            self.logical_scroll_top = None;
+        let moved = new_scroll_top != old_scroll_top;
+        let stopped_following = if delta.y > px(0.)
+            && matches!(self.follow_state, FollowState::Tail { is_following: true })
+        {
+            self.follow_state.stop_following();
+            true
         } else {
+            false
+        };
+        if !moved && !stopped_following {
+            return false;
+        }
+
+        let after_scroll_top = if moved {
             let (start, ..) =
                 self.items
                     .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
-            let scroll_top = ListOffset {
+            let next_offset = ListOffset {
                 item_ix: start.count,
                 offset_in_item: new_scroll_top - start.height,
             };
-            // The user's scroll supersedes the position stashed by a
-            // remeasure; re-anchor the pending adjustment so it doesn't revert
-            // this scroll on the next layout.
-            self.rebase_pending_scroll(scroll_top);
-            self.logical_scroll_top = Some(scroll_top);
-        }
-
-        if delta.y > px(0.) {
-            self.follow_state.stop_following();
-        }
+            if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+                self.pending_scroll = None;
+                self.logical_scroll_top = None;
+            } else {
+                // The user's scroll supersedes the position stashed by a
+                // remeasure; re-anchor the pending adjustment so it doesn't revert
+                // this scroll on the next layout.
+                self.rebase_pending_scroll(next_offset);
+                self.logical_scroll_top = Some(next_offset);
+            }
+            next_offset
+        } else {
+            *scroll_top
+        };
 
         if let Some(handler) = self.scroll_handler.as_mut() {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
+            let count = self.items.summary().count;
+            let visible_range = Self::visible_range(&self.items, height, &after_scroll_top);
+            let at_top = count == 0 || new_scroll_top <= px(1.0);
+            let at_bottom = count == 0 || new_scroll_top >= scroll_max - px(1.0);
+            self.last_scroll_event = Some((visible_range.clone(), at_top, at_bottom));
             handler(
                 &ListScrollEvent {
                     visible_range,
-                    count: self.items.summary().count,
+                    count,
                     is_scrolled: self.logical_scroll_top.is_some(),
                     is_following_tail: matches!(
                         self.follow_state,
                         FollowState::Tail { is_following: true }
                     ),
+                    at_top,
+                    at_bottom,
                 },
                 window,
                 cx,
@@ -957,6 +1069,7 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+        moved
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1056,6 +1169,29 @@ impl StateInner {
             }),
             AvailableSpace::MinContent,
         );
+
+        // Resolve a negative offset from `scroll_to` here rather than eagerly,
+        // because only layout can measure the items above the anchor. Walking
+        // upward against real heights is what keeps the anchor item at a fixed
+        // on-screen position when unmeasured items were spliced in above it.
+        if scroll_top.offset_in_item < px(0.) {
+            let mut cursor = old_items.cursor::<Count>(());
+            cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+            while scroll_top.offset_in_item < px(0.) && scroll_top.item_ix > 0 {
+                cursor.prev();
+                let Some(item) = cursor.item() else {
+                    break;
+                };
+                let size = item.size().unwrap_or_else(|| {
+                    let mut element = render_item(cursor.start().0, window, cx);
+                    element.layout_as_root(available_item_space, window, cx)
+                });
+                scroll_top.item_ix = cursor.start().0;
+                scroll_top.offset_in_item += size.height;
+            }
+            scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
+            self.logical_scroll_top = Some(scroll_top);
+        }
 
         let mut cursor = old_items.cursor::<Count>(());
 
@@ -1257,16 +1393,18 @@ impl StateInner {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<LayoutItemsResponse, ListOffset> {
+        // Rows are as wide as the list is inside its left and right padding.
+        let content_width = padded_width(bounds.size.width, &padding);
         window.transact(|window| {
             match self.measuring_behavior {
                 ListMeasuringBehavior::Measure(has_measured) if !has_measured => {
-                    self.layout_all_items(bounds.size.width, render_item, window, cx);
+                    self.layout_all_items(content_width, render_item, window, cx);
                 }
                 _ => {}
             }
 
             let mut layout_response = self.layout_items(
-                Some(bounds.size.width),
+                Some(content_width),
                 bounds.size.height,
                 &padding,
                 render_item,
@@ -1279,7 +1417,7 @@ impl StateInner {
 
             // Only paint the visible items, if there is actually any space for them (taking padding into account)
             if bounds.size.height > padding.top + padding.bottom {
-                let mut item_origin = bounds.origin + Point::new(px(0.), padding.top);
+                let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                 item_origin.y -= layout_response.scroll_top.offset_in_item;
                 for item in &mut layout_response.item_layouts {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1308,10 +1446,8 @@ impl StateInner {
                                     };
                                     let size = prev_item.size().unwrap_or_else(|| {
                                         let mut element = render_item(cursor.start().0, window, cx);
-                                        let item_available_size = size(
-                                            bounds.size.width.into(),
-                                            AvailableSpace::MinContent,
-                                        );
+                                        let item_available_size =
+                                            size(content_width.into(), AvailableSpace::MinContent);
                                         element.layout_as_root(item_available_size, window, cx)
                                     });
                                     item_ix = cursor.start().0;
@@ -1339,7 +1475,7 @@ impl StateInner {
                                 let size = item.size().unwrap_or_else(|| {
                                     let mut item = render_item(cursor.start().0, window, cx);
                                     let item_available_size =
-                                        size(bounds.size.width.into(), AvailableSpace::MinContent);
+                                        size(content_width.into(), AvailableSpace::MinContent);
                                     item.layout_as_root(item_available_size, window, cx)
                                 });
                                 height -= size.height;
@@ -1438,15 +1574,25 @@ pub struct ListOffset {
 }
 
 impl Element for List {
-    type RequestLayoutState = ();
+    type RequestLayoutState = Option<(Pixels, Option<Pixels>)>;
     type PrepaintState = ListPrepaintState;
 
     fn id(&self) -> Option<crate::ElementId> {
-        None
+        self.interactivity.element_id.clone()
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
+        self.interactivity.source_location()
+    }
+
+    fn a11y_role(&self) -> Option<accesskit::Role> {
+        self.interactivity
+            .override_role
+            .filter(|role| *role != accesskit::Role::GenericContainer)
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        self.interactivity.write_a11y_info(node);
     }
 
     fn request_layout(
@@ -1456,71 +1602,103 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
-        let layout_id = match self.sizing_behavior {
+        match self.sizing_behavior {
             ListSizingBehavior::Infer => {
                 let mut style = Style::default();
                 style.overflow.y = Overflow::Scroll;
                 style.refine(&self.style);
-                window.with_text_style(style.text_style().cloned(), |window| {
-                    let state = &mut *self.state.0.borrow_mut();
+                let (layout_id, total_height, measured_at_width) =
+                    window.with_text_style(style.text_style().cloned(), |window| {
+                        let state = &mut *self.state.0.borrow_mut();
 
-                    let available_height = if let Some(last_bounds) = state.last_layout_bounds {
-                        last_bounds.size.height
-                    } else {
-                        // If we don't have the last layout bounds (first render),
-                        // we might just use the overdraw value as the available height to layout enough items.
-                        state.overdraw
-                    };
-                    let padding = style.padding.to_pixels(
-                        state.last_layout_bounds.unwrap_or_default().size.into(),
-                        window.rem_size(),
-                    );
+                        let available_height = if let Some(last_bounds) = state.last_layout_bounds {
+                            last_bounds.size.height
+                        } else {
+                            // If we don't have the last layout bounds (first render),
+                            // we might just use the overdraw value as the available height to layout enough items.
+                            state.overdraw
+                        };
+                        let padding = style.padding.to_pixels(
+                            state.last_layout_bounds.unwrap_or_default().size.into(),
+                            window.rem_size(),
+                        );
+                        let last_content_width = state
+                            .last_layout_bounds
+                            .map(|last_bounds| padded_width(last_bounds.size.width, &padding));
 
-                    let layout_response = state.layout_items(
-                        None,
-                        available_height,
-                        &padding,
-                        &mut self.render_item,
-                        window,
-                        cx,
-                    );
-                    let max_element_width = layout_response.max_item_width;
+                        let summary = state.items.summary();
+                        let (max_element_width, total_height, measured_at_width) = if summary
+                            .unrendered_count
+                            == 0
+                            && state.last_measured_width.is_some()
+                            && last_content_width == state.last_measured_width
+                        {
+                            (
+                                state.last_max_item_width,
+                                summary.height,
+                                state.last_measured_width,
+                            )
+                        } else {
+                            let measure_width = if state.last_frame_culled
+                                || matches!(style.size.width, Length::Definite(_))
+                            {
+                                last_content_width
+                            } else {
+                                None
+                            };
+                            let layout_response = state.layout_items(
+                                measure_width,
+                                available_height,
+                                &padding,
+                                &mut self.render_item,
+                                window,
+                                cx,
+                            );
+                            state.last_max_item_width = layout_response.max_item_width;
+                            let summary = state.items.summary();
+                            if measure_width.is_some() && summary.unrendered_count == 0 {
+                                state.last_measured_width = measure_width;
+                            }
+                            (
+                                layout_response.max_item_width,
+                                summary.height,
+                                measure_width,
+                            )
+                        };
 
-                    let summary = state.items.summary();
-                    let total_height = summary.height;
-
-                    window.request_measured_layout(
-                        style,
-                        move |known_dimensions, available_space, _window, _cx| {
-                            let width =
-                                known_dimensions
-                                    .width
-                                    .unwrap_or(match available_space.width {
+                        let layout_id = window.request_measured_layout(
+                            style,
+                            move |known_dimensions, available_space, _window, _cx| {
+                                let width = known_dimensions.width.unwrap_or(
+                                    match available_space.width {
                                         AvailableSpace::Definite(x) => x,
                                         AvailableSpace::MinContent | AvailableSpace::MaxContent => {
                                             max_element_width
                                         }
-                                    });
-                            let height = match available_space.height {
-                                AvailableSpace::Definite(height) => total_height.min(height),
-                                AvailableSpace::MinContent | AvailableSpace::MaxContent => {
-                                    total_height
-                                }
-                            };
-                            size(width, height)
-                        },
-                    )
-                })
+                                    },
+                                );
+                                let height = match available_space.height {
+                                    AvailableSpace::Definite(height) => total_height.min(height),
+                                    AvailableSpace::MinContent | AvailableSpace::MaxContent => {
+                                        total_height
+                                    }
+                                };
+                                size(width, height)
+                            },
+                        );
+                        (layout_id, total_height, measured_at_width)
+                    });
+                (layout_id, Some((total_height, measured_at_width)))
             }
             ListSizingBehavior::Auto => {
                 let mut style = Style::default();
                 style.refine(&self.style);
-                window.with_text_style(style.text_style().cloned(), |window| {
+                let layout_id = window.with_text_style(style.text_style().cloned(), |window| {
                     window.request_layout(style, None, cx)
-                })
+                });
+                (layout_id, None)
             }
-        };
-        (layout_id, ())
+        }
     }
 
     fn prepaint(
@@ -1528,7 +1706,7 @@ impl Element for List {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
+        request_layout_state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> ListPrepaintState {
@@ -1540,14 +1718,28 @@ impl Element for List {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        // If the width of the list has changed, invalidate all cached item heights
-        if state
-            .last_layout_bounds
-            .is_none_or(|last_bounds| last_bounds.size.width != bounds.size.width)
-        {
+        let padding = style
+            .padding
+            .to_pixels(bounds.size.into(), window.rem_size());
+        let content_width = padded_width(bounds.size.width, &padding);
+
+        // A change in the width rows get, from the list's own width or its
+        // horizontal padding, can alter wrapped heights. Keep the last size as a
+        // hint so off-screen rows do not collapse to 0. First layout must not wipe
+        // with_uniform_item_height hints.
+        let width_changed = state.last_layout_bounds.is_some_and(|last_bounds| {
+            padded_width(
+                last_bounds.size.width,
+                &state.last_padding.unwrap_or_default(),
+            ) != content_width
+        });
+        let needs_width_remeasure = width_changed
+            || request_layout_state
+                .is_some_and(|(_, measured_at)| measured_at != Some(content_width));
+        if needs_width_remeasure {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: item.size().or(item.size_hint()),
                     focus_handle: item.focus_handle(),
                 }),
                 (),
@@ -1555,11 +1747,44 @@ impl Element for List {
 
             state.items = new_items;
             state.measuring_behavior.reset();
+            state.last_measured_width = None;
         }
 
-        let padding = style
-            .padding
-            .to_pixels(bounds.size.into(), window.rem_size());
+        let should_cull = state.offscreen_culling
+            && self.sizing_behavior == ListSizingBehavior::Infer
+            && state.pending_scroll.is_none()
+            && window.requested_autoscroll.is_none()
+            && !window
+                .scale_bounds(bounds)
+                .intersects(&window.content_mask().bounds);
+
+        if should_cull {
+            let height_grew_with_unrendered = state.items.summary().unrendered_count > 0
+                && state.last_layout_bounds.is_some_and(|last_bounds| {
+                    (bounds.size.height - last_bounds.size.height).abs() > px(0.5)
+                });
+            if needs_width_remeasure || height_grew_with_unrendered {
+                let view = window.current_view();
+                window.defer(cx, move |_, cx| {
+                    cx.notify(view);
+                });
+            }
+            state.last_layout_bounds = Some(bounds);
+            state.last_padding = Some(padding);
+            state.last_frame_culled = true;
+            return ListPrepaintState {
+                hitbox,
+                layout: LayoutItemsResponse {
+                    max_item_width: state.last_max_item_width,
+                    scroll_top: state.logical_scroll_top(),
+                    item_layouts: VecDeque::new(),
+                },
+                culled: true,
+            };
+        }
+
+        state.last_frame_culled = false;
+
         let layout =
             match state.prepaint_items(bounds, padding, true, &mut self.render_item, window, cx) {
                 Ok(layout) => layout,
@@ -1571,9 +1796,77 @@ impl Element for List {
                 }
             };
 
+        state.last_max_item_width = layout.max_item_width;
+        if state.items.summary().unrendered_count == 0 {
+            state.last_measured_width = Some(content_width);
+        } else {
+            state.last_measured_width = None;
+        }
+
+        if let Some((expected_height, _)) = *request_layout_state {
+            let actual_height = state.items.summary().height;
+            if (actual_height - expected_height).abs() > px(0.5) {
+                let view = window.current_view();
+                window.defer(cx, move |_, cx| {
+                    cx.notify(view);
+                });
+            }
+        }
+
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
-        ListPrepaintState { hitbox, layout }
+
+        if state.scroll_handler.is_some() && bounds.size.height > px(0.) {
+            let count = state.items.summary().count;
+            let total_height = state.items.summary().height + padding.top + padding.bottom;
+            let scroll_max = (total_height - bounds.size.height).max(px(0.));
+            let scroll_offset = state.scroll_top(&layout.scroll_top);
+            let at_top = count == 0
+                || (layout.scroll_top.item_ix == 0 && layout.scroll_top.offset_in_item <= px(1.0));
+            let at_bottom = count == 0
+                || layout.scroll_top.item_ix >= count
+                || scroll_offset >= scroll_max - px(1.0);
+            let visible_range =
+                StateInner::visible_range(&state.items, bounds.size.height, &layout.scroll_top);
+            let next_key = (visible_range.clone(), at_top, at_bottom);
+            if state.last_scroll_event.as_ref() != Some(&next_key) {
+                state.last_scroll_event = Some(next_key);
+                let is_scrolled = state.logical_scroll_top.is_some();
+                let is_following_tail = matches!(
+                    state.follow_state,
+                    FollowState::Tail { is_following: true }
+                );
+                let list_state = self.state.clone();
+                window.defer(cx, move |window, cx| {
+                    let mut inner = list_state.0.borrow_mut();
+                    if let Some(mut handler) = inner.scroll_handler.take() {
+                        drop(inner);
+                        handler(
+                            &ListScrollEvent {
+                                visible_range,
+                                count,
+                                is_scrolled,
+                                is_following_tail,
+                                at_top,
+                                at_bottom,
+                            },
+                            window,
+                            cx,
+                        );
+                        let mut inner = list_state.0.borrow_mut();
+                        if inner.scroll_handler.is_none() {
+                            inner.scroll_handler = Some(handler);
+                        }
+                    }
+                });
+            }
+        }
+
+        ListPrepaintState {
+            hitbox,
+            layout,
+            culled: false,
+        }
     }
 
     fn paint(
@@ -1594,30 +1887,56 @@ impl Element for List {
         // to prevent the list from scrolling. This matches the ordering of
         // div-based scroll containers.
         let list_state = self.state.clone();
+        let latch_target = ScrollLatchTarget::List(Rc::as_ptr(&list_state.0) as usize);
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
-                let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
-                list_state.0.borrow_mut().scroll(
-                    &scroll_top,
-                    height,
-                    pixel_delta,
-                    current_view,
-                    window,
-                    cx,
-                )
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let latched_to_self = match window.scroll_latch_for(latch_target) {
+                ScrollLatch::LatchedToSelf => true,
+                ScrollLatch::Unlatched => {
+                    if !hitbox_id.should_handle_scroll(window) {
+                        return;
+                    }
+                    false
+                }
+                ScrollLatch::LatchedToOther | ScrollLatch::Blocked => return,
+            };
+
+            let candidate_delta = accumulated_scroll_delta.coalesce(event.delta);
+            let pixel_delta = candidate_delta.pixel_delta(px(20.));
+            if list_state.0.borrow_mut().scroll(
+                &scroll_top,
+                height,
+                pixel_delta,
+                current_view,
+                window,
+                cx,
+            ) {
+                accumulated_scroll_delta = candidate_delta;
+                if latched_to_self {
+                    window.touch_scroll_latch(latch_target, event);
+                } else {
+                    window.latch_scroll_target(latch_target, event, ScrollLatchAxes::VERTICAL);
+                }
+                cx.stop_propagation();
+            } else if latched_to_self {
+                window.touch_scroll_latch(latch_target, event);
+                cx.stop_propagation();
             }
         });
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for item in &mut prepaint.layout.item_layouts {
-                item.element.paint(window, cx);
-            }
-        });
+        if !prepaint.culled {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for item in &mut prepaint.layout.item_layouts {
+                    item.element.paint(window, cx);
+                }
+            });
+        }
     }
 }
 
@@ -1634,6 +1953,14 @@ impl Styled for List {
         &mut self.style
     }
 }
+
+impl InteractiveElement for List {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        &mut self.interactivity
+    }
+}
+
+impl StatefulInteractiveElement for List {}
 
 impl sum_tree::Item for ListItem {
     type Summary = ListItemSummary;
@@ -1652,6 +1979,7 @@ impl sum_tree::Item for ListItem {
                 } else {
                     px(0.)
                 },
+                measured_height: px(0.),
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: size_hint.is_none(),
             },
@@ -1662,6 +1990,7 @@ impl sum_tree::Item for ListItem {
                 rendered_count: 1,
                 unrendered_count: 0,
                 height: size.height,
+                measured_height: size.height,
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: false,
             },
@@ -1679,6 +2008,7 @@ impl sum_tree::ContextLessSummary for ListItemSummary {
         self.rendered_count += summary.rendered_count;
         self.unrendered_count += summary.unrendered_count;
         self.height += summary.height;
+        self.measured_height += summary.measured_height;
         self.has_focus_handles |= summary.has_focus_handles;
         self.has_unknown_height |= summary.has_unknown_height;
     }
@@ -1724,9 +2054,9 @@ mod test {
     use std::rc::Rc;
 
     use crate::{
-        self as gpui, AppContext, Bounds, Context, Element, FollowMode, InteractiveElement,
-        IntoElement, ListState, Render, Styled, TestAppContext, Window, canvas, div, list, point,
-        px, size,
+        self as gpui, AppContext, AvailableSpace, Bounds, Context, Element, FollowMode,
+        InteractiveElement, IntoElement, ListState, ParentElement, Render, Styled, TestAppContext,
+        Window, canvas, div, list, point, prelude::FluentBuilder, px, size,
     };
 
     #[gpui::test]
@@ -2969,5 +3299,831 @@ mod test {
              the bottom of its track, even when content has grown during the drag \
              (so frozen_bottom < live_bottom)"
         );
+    }
+
+    #[gpui::test]
+    fn test_scroll_to_reveal_item_does_not_scroll_up_for_visible_middle_item(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        // Item 0 is tall (200px, e.g. header/title), items 1..10 are 40px each (total 560px).
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |ix, _, _| {
+                    let h = if ix == 0 { px(200.) } else { px(40.) };
+                    div().h(h).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| TestView(state.clone())));
+        // Viewport height = 400px; max scroll = 560 - 400 = 160px (item_ix = 0, offset = 160px).
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(160.),
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(400.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(160.));
+
+        // Item 4 spans y = 320..360, completely visible inside [160, 560].
+        // Revealing it must NOT scroll back up!
+        state.scroll_to_reveal_item(4);
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(160.));
+
+        // Scroll partway down (offset = 40px, visible [40, 440]) and reveal item 9 (520..560).
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(40.),
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(200.), px(400.)), |_, _| {
+            view.into_any_element()
+        });
+        state.scroll_to_reveal_item(9);
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(160.));
+    }
+
+    #[gpui::test]
+    fn test_uniform_height_hints_survive_first_layout(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.))
+            .with_uniform_item_height(px(40.));
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(40.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(160.)), |_, cx| {
+            cx.new(|_| TestView(state.clone())).into_any_element()
+        });
+
+        state.scroll_to(crate::ListOffset {
+            item_ix: 80,
+            offset_in_item: px(0.),
+        });
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-3200.));
+    }
+
+    #[gpui::test]
+    fn test_infer_total_height_cache_hit_and_invalidation(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+
+        let state = ListState::new(3, crate::ListAlignment::Top, px(500.));
+        state.set_offscreen_culling(true);
+
+        let render_calls = Rc::new(Cell::new(0usize));
+        let width_px = Rc::new(Cell::new(100.0_f32));
+        let offset_y = Rc::new(Cell::new(0.0_f32));
+
+        struct TestView {
+            state: ListState,
+            render_calls: Rc<Cell<usize>>,
+            width_px: Rc<Cell<f32>>,
+            offset_y: Rc<Cell<f32>>,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let calls = self.render_calls.clone();
+                div()
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(self.width_px.get()))
+                            .pt(px(self.offset_y.get()))
+                            .child(
+                                list(self.state.clone(), move |_, _, _| {
+                                    calls.set(calls.get() + 1);
+                                    div().h(px(25.)).w_full().into_any()
+                                })
+                                .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+                                .w_full(),
+                            ),
+                    )
+            }
+        }
+
+        let view = window.update(|_, cx| {
+            cx.new(|_| TestView {
+                state: state.clone(),
+                render_calls: render_calls.clone(),
+                width_px: width_px.clone(),
+                offset_y: offset_y.clone(),
+            })
+        });
+
+        // Visible frame 1: request_layout + prepaint both render items.
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(render_calls.get(), 6);
+        assert!(!state.last_frame_culled());
+
+        // Visible frame 2 (same width): request_layout hits total height cache (0 calls),
+        // prepaint still renders visible items (3 calls).
+        render_calls.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(render_calls.get(), 3);
+
+        // Move offscreen with culling enabled: both request_layout cache and prepaint culling hit -> 0 calls.
+        offset_y.set(300.0);
+        render_calls.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(render_calls.get(), 0);
+        assert!(state.last_frame_culled());
+
+        // Width change while offscreen invalidates the cache.
+        width_px.set(140.0);
+        render_calls.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        // request_layout used old width cache on the resize frame, prepaint detected width change & invalidated.
+        assert_eq!(render_calls.get(), 0);
+        assert!(state.last_frame_culled());
+
+        // Next offscreen frame re-measures at the new width (3 calls in request_layout),
+        // and the frame after hits the cache again (0 calls).
+        render_calls.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(render_calls.get(), 3);
+
+        render_calls.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(render_calls.get(), 0);
+
+        // remeasure_items invalidates the cache as well (layout_items re-renders all 3 visible items).
+        state.remeasure_items(1..2);
+        render_calls.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(render_calls.get(), 3);
+
+        render_calls.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+            view.into_any_element()
+        });
+        assert_eq!(render_calls.get(), 0);
+    }
+
+    #[gpui::test]
+    fn test_infer_height_mismatch_triggers_notify(cx: &mut TestAppContext) {
+        let state = ListState::new(2, crate::ListAlignment::Top, px(500.));
+        let row_height = Rc::new(Cell::new(30.0_f32));
+        let measured_total_height = Rc::new(Cell::new(0.0_f32));
+
+        struct TestView {
+            state: ListState,
+            row_height: Rc<Cell<f32>>,
+            measured_total_height: Rc<Cell<f32>>,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let row_h = self.row_height.get();
+                let measured = self.measured_total_height.clone();
+                div()
+                    .w(px(120.))
+                    .child(
+                        div()
+                            .w_full()
+                            .child(
+                                list(self.state.clone(), move |_, _, _| {
+                                    div().h(px(row_h)).w_full().into_any()
+                                })
+                                .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+                                .w_full(),
+                            )
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, _, _| {
+                                        measured.set(f32::from(bounds.size.height));
+                                    },
+                                )
+                                .absolute()
+                                .size_full(),
+                            ),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| TestView {
+            state: state.clone(),
+            row_height: row_height.clone(),
+            measured_total_height: measured_total_height.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(measured_total_height.get(), 60.0);
+
+        // Mutate row height without calling remeasure_items: on the next render,
+        // request_layout returns cached 60px, prepaint measures 110px and calls cx.notify,
+        // so run_until_parked settles at 110px.
+        row_height.set(55.0);
+        window
+            .update(cx, |_, _, cx| {
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(measured_total_height.get(), 110.0);
+    }
+
+    #[gpui::test]
+    fn test_offscreen_culling_with_element_scale_and_scroll_guards(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+
+        let state = ListState::new(2, crate::ListAlignment::Top, px(500.));
+        state.set_offscreen_culling(true);
+
+        let painted_count = Rc::new(Cell::new(0usize));
+        let offset_y = Rc::new(Cell::new(205.0_f32));
+        let scale = Rc::new(Cell::new(0.95_f32));
+        let trigger_autoscroll = Rc::new(Cell::new(false));
+
+        struct ScaledWrapper {
+            scale: f32,
+            child: Option<gpui::AnyElement>,
+        }
+
+        impl Element for ScaledWrapper {
+            type RequestLayoutState = gpui::LayoutId;
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<gpui::ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&gpui::GlobalElementId>,
+                _: Option<&gpui::InspectorElementId>,
+                window: &mut Window,
+                cx: &mut gpui::App,
+            ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+                let child_id = self.child.as_mut().unwrap().request_layout(window, cx);
+                let style = gpui::Style {
+                    size: size(gpui::relative(1.).into(), gpui::Length::Auto),
+                    ..Default::default()
+                };
+                let layout_id = window.request_layout(style, [child_id], cx);
+                (layout_id, child_id)
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&gpui::GlobalElementId>,
+                _: Option<&gpui::InspectorElementId>,
+                _: Bounds<gpui::Pixels>,
+                _: &mut Self::RequestLayoutState,
+                window: &mut Window,
+                cx: &mut gpui::App,
+            ) {
+                let s = self.scale;
+                let child = self.child.as_mut().unwrap();
+                window.with_element_scale(s, s, point(px(0.), px(0.)), |window| {
+                    child.prepaint(window, cx);
+                });
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&gpui::GlobalElementId>,
+                _: Option<&gpui::InspectorElementId>,
+                _: Bounds<gpui::Pixels>,
+                _: &mut Self::RequestLayoutState,
+                _: &mut Self::PrepaintState,
+                window: &mut Window,
+                cx: &mut gpui::App,
+            ) {
+                let s = self.scale;
+                let child = self.child.as_mut().unwrap();
+                window.with_element_scale(s, s, point(px(0.), px(0.)), |window| {
+                    child.paint(window, cx);
+                });
+            }
+        }
+
+        impl IntoElement for ScaledWrapper {
+            type Element = Self;
+            fn into_element(self) -> Self::Element {
+                self
+            }
+        }
+
+        struct TestView {
+            state: ListState,
+            painted_count: Rc<Cell<usize>>,
+            offset_y: Rc<Cell<f32>>,
+            scale: Rc<Cell<f32>>,
+            trigger_autoscroll: Rc<Cell<bool>>,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted = self.painted_count.clone();
+                let autoscroll = self.trigger_autoscroll.get();
+                let list_el = list(self.state.clone(), move |_, _, _| {
+                    let painted = painted.clone();
+                    div()
+                        .h(px(30.))
+                        .w_full()
+                        .child(canvas(|_, _, _| {}, move |_, _, _, _| {
+                            painted.set(painted.get() + 1);
+                        }))
+                        .into_any()
+                })
+                .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+                .w_full();
+
+                let body = div()
+                    .w(px(100.))
+                    .pt(px(self.offset_y.get()))
+                    .when(autoscroll, |el| {
+                        el.child(canvas(
+                            |_, window, _| {
+                                window.request_autoscroll(Bounds::from_corners(
+                                    point(px(0.), px(0.)),
+                                    point(px(10.), px(10.)),
+                                ));
+                            },
+                            |_, _, _, _| {},
+                        ))
+                    })
+                    .child(list_el)
+                    .into_any_element();
+
+                div()
+                    .w(px(100.))
+                    .h(px(200.))
+                    .overflow_hidden()
+                    .child(ScaledWrapper {
+                        scale: self.scale.get(),
+                        child: Some(body),
+                    })
+            }
+        }
+
+        let view = window.update(|_, cx| {
+            cx.new(|_| TestView {
+                state: state.clone(),
+                painted_count: painted_count.clone(),
+                offset_y: offset_y.clone(),
+                scale: scale.clone(),
+                trigger_autoscroll: trigger_autoscroll.clone(),
+            })
+        });
+
+        // At offset_y = 205 and scale = 0.95 around (0, 0), scaled top is 194.75 < 200:
+        // intersects viewport content mask (0..200), so it MUST NOT be culled.
+        painted_count.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert!(!state.last_frame_culled());
+        assert_eq!(painted_count.get(), 2);
+
+        // At offset_y = 215 and scale = 0.95 around (0, 0), scaled top is 204.25 > 200:
+        // does NOT intersect viewport content mask (0..200), so it MUST be culled.
+        offset_y.set(215.0);
+        painted_count.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert!(state.last_frame_culled());
+        assert_eq!(painted_count.get(), 0);
+
+        // With pending_scroll present, offscreen culling is skipped.
+        state.0.borrow_mut().pending_scroll = Some(super::PendingScroll::Absolute {
+            item_ix: 0,
+            offset: px(5.),
+        });
+        painted_count.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert!(!state.last_frame_culled());
+        assert!(painted_count.get() > 0);
+
+        // Once pending_scroll is cleared, culling resumes.
+        state.0.borrow_mut().pending_scroll = None;
+        painted_count.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert!(state.last_frame_culled());
+        assert_eq!(painted_count.get(), 0);
+
+        // With requested_autoscroll present, offscreen culling is skipped.
+        trigger_autoscroll.set(true);
+        painted_count.set(0);
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.into_any_element()
+        });
+        assert!(!state.last_frame_culled());
+        assert!(painted_count.get() > 0);
+    }
+
+    #[gpui::test]
+    fn test_infer_offscreen_first_frame_wraps_to_width(cx: &mut TestAppContext) {
+        struct WrappingRow;
+
+        impl Element for WrappingRow {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<gpui::ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&gpui::GlobalElementId>,
+                _: Option<&gpui::InspectorElementId>,
+                window: &mut Window,
+                _: &mut gpui::App,
+            ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+                let layout_id = window.request_measured_layout(
+                    gpui::Style::default(),
+                    move |known_dimensions, available_space, _window, _cx| {
+                        let width = known_dimensions.width.unwrap_or(match available_space.width {
+                            AvailableSpace::Definite(x) => x,
+                            AvailableSpace::MinContent | AvailableSpace::MaxContent => px(240.),
+                        });
+                        let wrapped = match available_space.width {
+                            AvailableSpace::Definite(w) if w <= px(100.) => true,
+                            _ => known_dimensions.width.is_some_and(|w| w <= px(100.)),
+                        };
+                        let height = if wrapped { px(60.) } else { px(20.) };
+                        size(width, height)
+                    },
+                );
+                (layout_id, ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&gpui::GlobalElementId>,
+                _: Option<&gpui::InspectorElementId>,
+                _: Bounds<gpui::Pixels>,
+                _: &mut Self::RequestLayoutState,
+                _: &mut Window,
+                _: &mut gpui::App,
+            ) {
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&gpui::GlobalElementId>,
+                _: Option<&gpui::InspectorElementId>,
+                _: Bounds<gpui::Pixels>,
+                _: &mut Self::RequestLayoutState,
+                _: &mut Self::PrepaintState,
+                _: &mut Window,
+                _: &mut gpui::App,
+            ) {
+            }
+        }
+
+        impl IntoElement for WrappingRow {
+            type Element = Self;
+            fn into_element(self) -> Self::Element {
+                self
+            }
+        }
+
+        let state = ListState::new(3, crate::ListAlignment::Top, px(500.));
+        state.set_offscreen_culling(true);
+        let measured_height = Rc::new(Cell::new(0.0_f32));
+        let offset_y = Rc::new(Cell::new(300.0_f32));
+
+        struct TestView {
+            state: ListState,
+            measured_height: Rc<Cell<f32>>,
+            offset_y: Rc<Cell<f32>>,
+        }
+
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let measured = self.measured_height.clone();
+                div()
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(80.))
+                            .pt(px(self.offset_y.get()))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .child(
+                                        list(self.state.clone(), |_, _, _| {
+                                            WrappingRow.into_any_element()
+                                        })
+                                        .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+                                        .w_full(),
+                                    )
+                                    .child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, _, _| {
+                                                measured.set(f32::from(bounds.size.height));
+                                            },
+                                        )
+                                        .absolute()
+                                        .size_full(),
+                                    ),
+                            ),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| TestView {
+            state: state.clone(),
+            measured_height: measured_height.clone(),
+            offset_y: offset_y.clone(),
+        });
+        cx.run_until_parked();
+
+        // First frame mounted offscreen at MaxContent (3 * 20 = 60), deferred notify
+        // re-measures at width=80 -> 3 * 60 = 180 while still culled.
+        assert!(state.last_frame_culled());
+        assert_eq!(measured_height.get(), 180.0);
+
+        // Re-measuring offscreen items continues to use the container width (80px), not MaxContent.
+        state.remeasure_items(1..2);
+        window
+            .update(cx, |_, _, cx| {
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(state.last_frame_culled());
+        assert_eq!(measured_height.get(), 180.0);
+
+        // Moving into view renders immediately at 180px without jumping.
+        offset_y.set(0.0);
+        window
+            .update(cx, |_, _, cx| {
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!state.last_frame_culled());
+        assert_eq!(measured_height.get(), 180.0);
+    }
+
+    #[gpui::test]
+    fn test_nested_list_scroll_stops_propagation_until_boundary(cx: &mut TestAppContext) {
+        use crate::StatefulInteractiveElement;
+        let outer = crate::ScrollHandle::new();
+        let state = ListState::new(8, crate::ListAlignment::Top, px(200.)).measure_all();
+
+        struct NestedListView {
+            outer: crate::ScrollHandle,
+            state: ListState,
+        }
+
+        impl Render for NestedListView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(600.))
+                            .child(
+                                list(self.state.clone(), |_, _, _| {
+                                    div().h(px(20.)).w_full().into_any()
+                                })
+                                .w(px(200.))
+                                .h(px(100.)),
+                            ),
+                    )
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view({
+            let outer = outer.clone();
+            let state = state.clone();
+            move |_, _| NestedListView { outer, state }
+        });
+        cx.run_until_parked();
+
+        let send = |cx: &mut crate::VisualTestContext,
+                    dy: f32,
+                    touch_phase: crate::TouchPhase,
+                    momentum_phase: Option<crate::TouchPhase>| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                touch_phase,
+                momentum_phase,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+
+        // List has 8 * 20 = 160px inside 100px viewport -> scroll_max = 60px.
+        // Single trackpad flick + momentum stops at list bottom and does not spill to outer.
+        send(cx, -40., crate::TouchPhase::Started, None);
+        assert_eq!(state.logical_scroll_top().item_ix, 2);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        send(cx, -40., crate::TouchPhase::Moved, None);
+        send(cx, -40., crate::TouchPhase::Moved, None);
+        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(
+            cx,
+            -60.,
+            crate::TouchPhase::Moved,
+            Some(crate::TouchPhase::Started),
+        );
+        send(
+            cx,
+            0.,
+            crate::TouchPhase::Ended,
+            Some(crate::TouchPhase::Ended),
+        );
+        assert_eq!(state.logical_scroll_top().item_ix, 3);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        // New gesture while already at bottom chains to outer scroll container.
+        send(cx, -40., crate::TouchPhase::Started, None);
+        send(cx, 0., crate::TouchPhase::Ended, None);
+        assert_eq!(state.logical_scroll_top().item_ix, 3);
+        assert_eq!(outer.offset().y, px(-40.));
+
+        // New gesture scrolling back up latches list; momentum stays at top without moving outer.
+        send(cx, 60., crate::TouchPhase::Started, None);
+        send(cx, 40., crate::TouchPhase::Moved, None);
+        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(
+            cx,
+            60.,
+            crate::TouchPhase::Moved,
+            Some(crate::TouchPhase::Started),
+        );
+        send(
+            cx,
+            0.,
+            crate::TouchPhase::Ended,
+            Some(crate::TouchPhase::Ended),
+        );
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
+        assert_eq!(outer.offset().y, px(-40.));
+
+        // New gesture already at top chains to outer.
+        send(cx, 40., crate::TouchPhase::Started, None);
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(outer.offset().y, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_inner_div_inside_outer_list_latches_per_gesture(cx: &mut TestAppContext) {
+        use crate::StatefulInteractiveElement;
+
+        let outer_list = ListState::new(10, crate::ListAlignment::Top, px(200.)).measure_all();
+        let thinking = crate::ScrollHandle::new();
+
+        struct SessionWithThinkingView {
+            outer_list: ListState,
+            thinking: crate::ScrollHandle,
+        }
+
+        impl Render for SessionWithThinkingView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let thinking = self.thinking.clone();
+                div().w(px(200.)).h(px(200.)).child(
+                    list(self.outer_list.clone(), move |ix, _, _| {
+                        if ix == 3 {
+                            div()
+                                .id("thinking")
+                                .w(px(200.))
+                                .h(px(120.))
+                                .overflow_y_scroll()
+                                .track_scroll(&thinking)
+                                .child(div().w(px(200.)).h(px(300.)))
+                                .into_any_element()
+                        } else {
+                            div().w(px(200.)).h(px(60.)).into_any_element()
+                        }
+                    })
+                    .w(px(200.))
+                    .h(px(200.)),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view({
+            let outer_list = outer_list.clone();
+            let thinking = thinking.clone();
+            move |_, _| SessionWithThinkingView {
+                outer_list,
+                thinking,
+            }
+        });
+        cx.run_until_parked();
+
+        // Position outer list at item 3 (thinking block occupies y=0..120) so outer has 180px above it.
+        outer_list.scroll_to(gpui::ListOffset {
+            item_ix: 3,
+            offset_in_item: px(0.),
+        });
+        thinking.set_offset(point(px(0.), px(-100.)));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        let send = |cx: &mut crate::VisualTestContext,
+                    dy: f32,
+                    touch_phase: crate::TouchPhase,
+                    momentum_phase: Option<crate::TouchPhase>| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                touch_phase,
+                momentum_phase,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+
+        // Hard upward trackpad flick inside Thinking block: reaches top (0) and absorbs all momentum;
+        // outer session list MUST stay on item 3 without jumping up!
+        send(cx, 60., crate::TouchPhase::Started, None);
+        send(cx, 80., crate::TouchPhase::Moved, None);
+        send(cx, 80., crate::TouchPhase::Moved, None);
+        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(
+            cx,
+            120.,
+            crate::TouchPhase::Moved,
+            Some(crate::TouchPhase::Started),
+        );
+        send(
+            cx,
+            100.,
+            crate::TouchPhase::Moved,
+            Some(crate::TouchPhase::Moved),
+        );
+        send(
+            cx,
+            0.,
+            crate::TouchPhase::Ended,
+            Some(crate::TouchPhase::Ended),
+        );
+        assert_eq!(thinking.offset().y, px(0.));
+        assert_eq!(outer_list.logical_scroll_top().item_ix, 3);
+        assert_eq!(outer_list.logical_scroll_top().offset_in_item, px(0.));
+
+        // Starting a NEW trackpad swipe up while Thinking is already at top scrolls outer list.
+        send(cx, 60., crate::TouchPhase::Started, None);
+        send(cx, 0., crate::TouchPhase::Ended, None);
+        assert_eq!(thinking.offset().y, px(0.));
+        assert_eq!(outer_list.logical_scroll_top().item_ix, 2);
+        assert_eq!(outer_list.logical_scroll_top().offset_in_item, px(0.));
     }
 }

@@ -5,8 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
-    Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, IsZero,
+    Pixels, Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
 };
 use std::{
     fmt::Debug,
@@ -36,12 +36,233 @@ impl From<bool> for PaddedBool32 {
     }
 }
 
+/// Axis-aligned 2D scale transform (`p' = p * scale + translate`) applied during prepaint and paint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElementScale {
+    /// Horizontal and vertical scale factors.
+    pub scale: Size<f32>,
+    /// Translation in window pixels (`origin * (1 - scale)` for a single pivot).
+    pub translate: Point<Pixels>,
+}
+
+impl Default for ElementScale {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl ElementScale {
+    /// Identity transform (`scale == 1.0`, zero translation).
+    #[inline]
+    pub const fn identity() -> Self {
+        Self {
+            scale: Size {
+                width: 1.0,
+                height: 1.0,
+            },
+            translate: Point {
+                x: Pixels::ZERO,
+                y: Pixels::ZERO,
+            },
+        }
+    }
+
+    /// Construct an axis-aligned scale around `origin` in window pixels.
+    #[inline]
+    pub fn around(scale_x: f32, scale_y: f32, origin: Point<Pixels>) -> Self {
+        let sx = if scale_x.is_finite() {
+            scale_x.max(0.0)
+        } else {
+            1.0
+        };
+        let sy = if scale_y.is_finite() {
+            scale_y.max(0.0)
+        } else {
+            1.0
+        };
+        Self {
+            scale: Size {
+                width: sx,
+                height: sy,
+            },
+            translate: Point::new(origin.x * (1.0 - sx), origin.y * (1.0 - sy)),
+        }
+    }
+
+    /// Returns `true` when this transform has no effect.
+    #[inline]
+    pub fn is_identity(self) -> bool {
+        self.scale.width == 1.0 && self.scale.height == 1.0 && self.translate.is_zero()
+    }
+
+    /// Compose `self` (outer) after `inner`: `self(inner(p))`.
+    #[inline]
+    pub fn compose(self, inner: Self) -> Self {
+        Self {
+            scale: Size {
+                width: self.scale.width * inner.scale.width,
+                height: self.scale.height * inner.scale.height,
+            },
+            translate: Point::new(
+                inner.translate.x * self.scale.width + self.translate.x,
+                inner.translate.y * self.scale.height + self.translate.y,
+            ),
+        }
+    }
+
+    /// Transform a point in window pixels.
+    #[inline]
+    pub fn apply_point(self, p: Point<Pixels>) -> Point<Pixels> {
+        Point::new(
+            p.x * self.scale.width + self.translate.x,
+            p.y * self.scale.height + self.translate.y,
+        )
+    }
+
+    /// Transform axis-aligned bounds in window pixels.
+    #[inline]
+    pub fn apply_bounds(self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        Bounds {
+            origin: self.apply_point(bounds.origin),
+            size: Size {
+                width: bounds.size.width * self.scale.width,
+                height: bounds.size.height * self.scale.height,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_scaled(self, scale_factor: f32) -> SceneScale {
+        SceneScale {
+            scale: self.scale,
+            translate: self.translate.scale(scale_factor),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SceneScale {
+    pub(crate) scale: Size<f32>,
+    pub(crate) translate: Point<ScaledPixels>,
+}
+
+impl SceneScale {
+    #[inline]
+    fn apply_point(self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
+        Point::new(
+            ScaledPixels(p.x.0 * self.scale.width + self.translate.x.0),
+            ScaledPixels(p.y.0 * self.scale.height + self.translate.y.0),
+        )
+    }
+
+    #[inline]
+    fn apply_bounds(self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: self.apply_point(bounds.origin),
+            size: Size {
+                width: ScaledPixels(bounds.size.width.0 * self.scale.width),
+                height: ScaledPixels(bounds.size.height.0 * self.scale.height),
+            },
+        }
+    }
+
+    #[inline]
+    fn apply_corners(self, corners: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
+        let r = self.scale.width.min(self.scale.height);
+        Corners {
+            top_left: ScaledPixels(corners.top_left.0 * r),
+            top_right: ScaledPixels(corners.top_right.0 * r),
+            bottom_right: ScaledPixels(corners.bottom_right.0 * r),
+            bottom_left: ScaledPixels(corners.bottom_left.0 * r),
+        }
+    }
+
+    #[inline]
+    fn apply_edges(self, edges: Edges<ScaledPixels>) -> Edges<ScaledPixels> {
+        Edges {
+            top: ScaledPixels(edges.top.0 * self.scale.height),
+            right: ScaledPixels(edges.right.0 * self.scale.width),
+            bottom: ScaledPixels(edges.bottom.0 * self.scale.height),
+            left: ScaledPixels(edges.left.0 * self.scale.width),
+        }
+    }
+
+    #[inline]
+    fn apply_sprite_transformation(self, transform: TransformationMatrix) -> TransformationMatrix {
+        if transform == TransformationMatrix::unit() {
+            return transform;
+        }
+        let sx = self.scale.width;
+        let sy = self.scale.height;
+        if sx.abs() <= 1e-6 || sy.abs() <= 1e-6 {
+            return transform;
+        }
+        let m_scale = TransformationMatrix {
+            rotation_scale: [[sx, 0.0], [0.0, sy]],
+            translation: [self.translate.x.0, self.translate.y.0],
+        };
+        let m_scale_inv = TransformationMatrix {
+            rotation_scale: [[1.0 / sx, 0.0], [0.0, 1.0 / sy]],
+            translation: [-self.translate.x.0 / sx, -self.translate.y.0 / sy],
+        };
+        m_scale.compose(transform).compose(m_scale_inv)
+    }
+
+    fn apply_primitive(self, primitive: &mut Primitive) {
+        let r = self.scale.width.min(self.scale.height);
+        match primitive {
+            Primitive::Shadow(shadow) => {
+                shadow.bounds = self.apply_bounds(shadow.bounds);
+                shadow.corner_radii = self.apply_corners(shadow.corner_radii);
+                shadow.blur_radius = ScaledPixels(shadow.blur_radius.0 * r);
+                shadow.element_bounds = self.apply_bounds(shadow.element_bounds);
+                shadow.element_corner_radii = self.apply_corners(shadow.element_corner_radii);
+            }
+            Primitive::Quad(quad) => {
+                quad.bounds = self.apply_bounds(quad.bounds);
+                quad.corner_radii = self.apply_corners(quad.corner_radii);
+                quad.border_widths = self.apply_edges(quad.border_widths);
+            }
+            Primitive::Path(path) => {
+                path.bounds = self.apply_bounds(path.bounds);
+                path.start = self.apply_point(path.start);
+                path.current = self.apply_point(path.current);
+                for vertex in &mut path.vertices {
+                    vertex.xy_position = self.apply_point(vertex.xy_position);
+                }
+            }
+            Primitive::Underline(underline) => {
+                underline.bounds = self.apply_bounds(underline.bounds);
+                underline.thickness = ScaledPixels(underline.thickness.0 * self.scale.height);
+            }
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.bounds = self.apply_bounds(sprite.bounds);
+                sprite.transformation = self.apply_sprite_transformation(sprite.transformation);
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.bounds = self.apply_bounds(sprite.bounds);
+                sprite.transformation = self.apply_sprite_transformation(sprite.transformation);
+            }
+            Primitive::PolychromeSprite(sprite) => {
+                sprite.bounds = self.apply_bounds(sprite.bounds);
+                sprite.corner_radii = self.apply_corners(sprite.corner_radii);
+            }
+            Primitive::Surface(surface) => {
+                surface.bounds = self.apply_bounds(surface.bounds);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
+    scale_stack: Vec<SceneScale>,
+    clip_stack: Vec<ContentMask<ScaledPixels>>,
+    opacity_stack: Vec<f32>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<Path<ScaledPixels>>,
@@ -58,6 +279,9 @@ impl Scene {
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
+        self.scale_stack.clear();
+        self.clip_stack.clear();
+        self.opacity_stack.clear();
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
@@ -70,6 +294,54 @@ impl Scene {
 
     pub fn len(&self) -> usize {
         self.paint_operations.len()
+    }
+
+    #[inline]
+    pub(crate) fn push_scale(&mut self, scale: SceneScale) {
+        self.scale_stack.push(scale);
+    }
+
+    #[inline]
+    pub(crate) fn pop_scale(&mut self) {
+        self.scale_stack.pop();
+    }
+
+    #[inline]
+    pub(crate) fn push_clip(&mut self, mask: ContentMask<ScaledPixels>) {
+        let effective = match self.clip_stack.last() {
+            Some(current) => current.intersect(&mask),
+            None => mask,
+        };
+        self.clip_stack.push(effective);
+        self.paint_operations.push(PaintOperation::StartClip(mask));
+    }
+
+    #[inline]
+    pub(crate) fn pop_clip(&mut self) {
+        self.clip_stack.pop();
+        self.paint_operations.push(PaintOperation::EndClip);
+    }
+
+    #[inline]
+    pub(crate) fn push_opacity(&mut self, opacity: f32) {
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let effective = match self.opacity_stack.last().copied() {
+            Some(current) => current * clamped,
+            None => clamped,
+        };
+        self.opacity_stack.push(effective);
+        self.paint_operations
+            .push(PaintOperation::StartOpacity(clamped));
+    }
+
+    #[inline]
+    pub(crate) fn pop_opacity(&mut self) {
+        self.opacity_stack.pop();
+        self.paint_operations.push(PaintOperation::EndOpacity);
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
@@ -86,12 +358,43 @@ impl Scene {
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
-        let clipped_bounds = primitive
+        if let Some(scale) = self.scale_stack.last().copied() {
+            scale.apply_primitive(&mut primitive);
+        }
+        self.push_primitive(primitive);
+    }
+
+    fn push_primitive(&mut self, mut primitive: Primitive) {
+        let base_clipped_bounds = primitive
             .bounds()
             .intersect(&primitive.content_mask().bounds);
 
-        if clipped_bounds.is_empty() {
+        if base_clipped_bounds.is_empty() {
             return;
+        }
+
+        // Preserve the primitive before transient `clip_stack` clamping and
+        // `opacity_stack` modulation so cached inner views retain unmodulated
+        // base primitives when an outer animated clip expands or opacity changes.
+        self.paint_operations
+            .push(PaintOperation::Primitive(primitive.clone()));
+
+        let clipped_bounds = if let Some(clip) = self.clip_stack.last() {
+            let mask = primitive.content_mask_mut();
+            *mask = mask.intersect(clip);
+            let clipped = primitive.bounds().intersect(&primitive.content_mask().bounds);
+            if clipped.is_empty() {
+                return;
+            }
+            clipped
+        } else {
+            base_clipped_bounds
+        };
+
+        if let Some(&opacity) = self.opacity_stack.last()
+            && opacity < 1.0
+        {
+            primitive.apply_opacity(opacity);
         }
 
         let order = self
@@ -134,16 +437,56 @@ impl Scene {
                 self.surfaces.push(surface.clone());
             }
         }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        self.replay_with_offset(range, prev_scene, Point::default(), None);
+    }
+
+    pub fn replay_with_offset(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        delta: Point<ScaledPixels>,
+        mask: Option<ContentMask<ScaledPixels>>,
+    ) {
+        let has_delta = delta.x.0 != 0.0 || delta.y.0 != 0.0;
         for operation in &prev_scene.paint_operations[range] {
             match operation {
-                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
-                PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
+                PaintOperation::Primitive(primitive) => {
+                    let mut primitive = primitive.clone();
+                    if has_delta {
+                        primitive.translate(delta);
+                    }
+                    if let Some(clip) = mask {
+                        let m = primitive.content_mask_mut();
+                        *m = m.intersect(&clip);
+                    }
+                    self.push_primitive(primitive);
+                }
+                PaintOperation::StartLayer(bounds) => {
+                    let mut bounds = *bounds;
+                    if has_delta {
+                        bounds.origin.x += delta.x;
+                        bounds.origin.y += delta.y;
+                    }
+                    self.push_layer(bounds);
+                }
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartClip(clip) => {
+                    let mut clip = *clip;
+                    if has_delta {
+                        clip.bounds.origin.x += delta.x;
+                        clip.bounds.origin.y += delta.y;
+                    }
+                    if let Some(outer) = mask {
+                        clip = clip.intersect(&outer);
+                    }
+                    self.push_clip(clip);
+                }
+                PaintOperation::EndClip => self.pop_clip(),
+                PaintOperation::StartOpacity(opacity) => self.push_opacity(*opacity),
+                PaintOperation::EndOpacity => self.pop_opacity(),
             }
         }
     }
@@ -215,6 +558,10 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    StartClip(ContentMask<ScaledPixels>),
+    EndClip,
+    StartOpacity(f32),
+    EndOpacity,
 }
 
 #[derive(Clone)]
@@ -255,6 +602,119 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+        }
+    }
+
+    pub fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+        }
+    }
+
+    pub(crate) fn translate(&mut self, delta: Point<ScaledPixels>) {
+        let shift_bounds = |bounds: &mut Bounds<ScaledPixels>| {
+            bounds.origin.x += delta.x;
+            bounds.origin.y += delta.y;
+        };
+        let shift_point = |point: &mut Point<ScaledPixels>| {
+            point.x += delta.x;
+            point.y += delta.y;
+        };
+        let shift_transform = |transform: TransformationMatrix| -> TransformationMatrix {
+            if transform == TransformationMatrix::unit() {
+                return transform;
+            }
+            let m_t = TransformationMatrix {
+                rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
+                translation: [delta.x.0, delta.y.0],
+            };
+            let m_inv = TransformationMatrix {
+                rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
+                translation: [-delta.x.0, -delta.y.0],
+            };
+            m_t.compose(transform).compose(m_inv)
+        };
+        match self {
+            Primitive::Shadow(shadow) => {
+                shift_bounds(&mut shadow.bounds);
+                shift_bounds(&mut shadow.element_bounds);
+                shift_bounds(&mut shadow.content_mask.bounds);
+            }
+            Primitive::Quad(quad) => {
+                shift_bounds(&mut quad.bounds);
+                shift_bounds(&mut quad.content_mask.bounds);
+            }
+            Primitive::Path(path) => {
+                shift_bounds(&mut path.bounds);
+                shift_bounds(&mut path.content_mask.bounds);
+                shift_point(&mut path.start);
+                shift_point(&mut path.current);
+                for vertex in &mut path.vertices {
+                    shift_point(&mut vertex.xy_position);
+                }
+            }
+            Primitive::Underline(underline) => {
+                shift_bounds(&mut underline.bounds);
+                shift_bounds(&mut underline.content_mask.bounds);
+            }
+            Primitive::MonochromeSprite(sprite) => {
+                shift_bounds(&mut sprite.bounds);
+                shift_bounds(&mut sprite.content_mask.bounds);
+                sprite.transformation = shift_transform(sprite.transformation);
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                shift_bounds(&mut sprite.bounds);
+                shift_bounds(&mut sprite.content_mask.bounds);
+                sprite.transformation = shift_transform(sprite.transformation);
+            }
+            Primitive::PolychromeSprite(sprite) => {
+                shift_bounds(&mut sprite.bounds);
+                shift_bounds(&mut sprite.content_mask.bounds);
+            }
+            Primitive::Surface(surface) => {
+                shift_bounds(&mut surface.bounds);
+                shift_bounds(&mut surface.content_mask.bounds);
+            }
+        }
+    }
+
+    pub(crate) fn apply_opacity(&mut self, opacity: f32) {
+        let factor = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        match self {
+            Primitive::Shadow(shadow) => {
+                shadow.color = shadow.color.opacity(factor);
+            }
+            Primitive::Quad(quad) => {
+                quad.background = quad.background.opacity(factor);
+                quad.border_color = quad.border_color.opacity(factor);
+            }
+            Primitive::Path(path) => {
+                path.color = path.color.opacity(factor);
+            }
+            Primitive::Underline(underline) => {
+                underline.color = underline.color.opacity(factor);
+            }
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.color = sprite.color.opacity(factor);
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.color = sprite.color.opacity(factor);
+            }
+            Primitive::PolychromeSprite(sprite) => {
+                sprite.opacity *= factor;
+            }
+            Primitive::Surface(_) => {}
         }
     }
 }
@@ -748,7 +1208,7 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    pub nearest_neighbor: PaddedBool32,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
     pub bounds: Bounds<ScaledPixels>,
@@ -763,7 +1223,7 @@ impl From<PolychromeSprite> for Primitive {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[allow(missing_docs)]
 pub struct PaintSurface {
     pub order: DrawOrder,
@@ -771,6 +1231,27 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(target_os = "macos")]
     pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    /// Type-erased GPU texture (`Arc<wgpu::Texture>`). Ported from gpui-ce
+    /// ([#39](https://github.com/gpui-ce/gpui-ce/commit/6d043b22e477)).
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub texture_size: Size<crate::DevicePixels>,
+}
+
+impl std::fmt::Debug for PaintSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("PaintSurface");
+        debug
+            .field("order", &self.order)
+            .field("bounds", &self.bounds)
+            .field("content_mask", &self.content_mask);
+        #[cfg(target_os = "macos")]
+        debug.field("image_buffer", &self.image_buffer);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        debug.field("texture_size", &self.texture_size);
+        debug.finish_non_exhaustive()
+    }
 }
 
 impl From<PaintSurface> for Primitive {
@@ -945,5 +1426,316 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AtlasTextureKind, DevicePixels, TileId, px, size};
+
+    #[test]
+    fn element_scale_around_and_compose() {
+        let id = ElementScale::around(1.0, 1.0, point(px(100.0), px(200.0)));
+        assert!(id.is_identity());
+
+        let s = ElementScale::around(0.95, 0.95, point(px(200.0), px(150.0)));
+        assert!(!s.is_identity());
+        let b = s.apply_bounds(Bounds::new(point(px(100.0), px(100.0)), size(px(200.0), px(100.0))));
+        assert!((b.origin.x.0 - 105.0).abs() < 1e-4);
+        assert!((b.origin.y.0 - 102.5).abs() < 1e-4);
+        assert!((b.size.width.0 - 190.0).abs() < 1e-4);
+        assert!((b.size.height.0 - 95.0).abs() < 1e-4);
+
+        // Center point stays fixed.
+        let center = s.apply_point(point(px(200.0), px(150.0)));
+        assert!((center.x.0 - 200.0).abs() < 1e-4);
+        assert!((center.y.0 - 150.0).abs() < 1e-4);
+
+        // Composition matches sequential application.
+        let inner = ElementScale::around(0.5, 0.8, point(px(40.0), px(60.0)));
+        let composed = s.compose(inner);
+        let p = point(px(80.0), px(120.0));
+        let seq = s.apply_point(inner.apply_point(p));
+        let cmp = composed.apply_point(p);
+        assert!((seq.x.0 - cmp.x.0).abs() < 1e-4);
+        assert!((seq.y.0 - cmp.y.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scene_scales_primitives_around_origin() {
+        let mut scene = Scene::default();
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(1000.0), ScaledPixels(1000.0)),
+            ),
+        };
+        let scale = ElementScale::around(0.5, 0.5, point(px(100.0), px(100.0))).to_scaled(2.0);
+        scene.push_scale(scale);
+
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds: Bounds::new(
+                point(ScaledPixels(100.0), ScaledPixels(100.0)),
+                size(ScaledPixels(200.0), ScaledPixels(200.0)),
+            ),
+            content_mask: mask.clone(),
+            background: Hsla::white().into(),
+            border_color: Hsla::black(),
+            corner_radii: Corners::all(ScaledPixels(16.0)),
+            border_widths: Edges::all(ScaledPixels(4.0)),
+        });
+
+        let tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Monochrome,
+            },
+            tile_id: TileId(1),
+            padding: 0,
+            bounds: Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(16), DevicePixels(16)),
+            ),
+        };
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            pad: 0,
+            bounds: Bounds::new(
+                point(ScaledPixels(200.0), ScaledPixels(200.0)),
+                size(ScaledPixels(40.0), ScaledPixels(20.0)),
+            ),
+            content_mask: mask,
+            color: Hsla::black(),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
+
+        scene.pop_scale();
+
+        assert_eq!(scene.quads.len(), 1);
+        let q = &scene.quads[0];
+        // Origin in ScaledPixels (factor 2.0) is (200, 200).
+        // Quad (100..300) scaled by 0.5 around 200 -> (150..250), size 100x100.
+        assert!((q.bounds.origin.x.0 - 150.0).abs() < 1e-4);
+        assert!((q.bounds.origin.y.0 - 150.0).abs() < 1e-4);
+        assert!((q.bounds.size.width.0 - 100.0).abs() < 1e-4);
+        assert!((q.bounds.size.height.0 - 100.0).abs() < 1e-4);
+        assert!((q.corner_radii.top_left.0 - 8.0).abs() < 1e-4);
+        assert!((q.border_widths.top.0 - 2.0).abs() < 1e-4);
+
+        assert_eq!(scene.monochrome_sprites.len(), 1);
+        let s = &scene.monochrome_sprites[0];
+        // Sprite at pivot (200, 200) keeps origin (200, 200) and halves size to (20, 10).
+        assert!((s.bounds.origin.x.0 - 200.0).abs() < 1e-4);
+        assert!((s.bounds.origin.y.0 - 200.0).abs() < 1e-4);
+        assert!((s.bounds.size.width.0 - 20.0).abs() < 1e-4);
+        assert!((s.bounds.size.height.0 - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scene_dynamic_opacity_stack_modulates_all_primitives_and_replays_cleanly() {
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size(ScaledPixels(1000.0), ScaledPixels(1000.0)),
+            ),
+        };
+        let bounds = Bounds::new(
+            point(ScaledPixels(10.0), ScaledPixels(10.0)),
+            size(ScaledPixels(100.0), ScaledPixels(40.0)),
+        );
+        let tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Monochrome,
+            },
+            tile_id: TileId(1),
+            padding: 0,
+            bounds: Bounds::new(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(16), DevicePixels(16)),
+            ),
+        };
+
+        let mut frame0 = Scene::default();
+        // Outer ancestor transient opacity = 0.2 (e.g. animation frame 0).
+        frame0.push_opacity(0.2);
+        let cached_start = frame0.len();
+
+        frame0.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(4.0),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask: mask,
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 0.8,
+            },
+            element_bounds: bounds,
+            element_corner_radii: Corners::default(),
+            inset: 0,
+            pad: 0,
+        });
+        frame0.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: mask,
+            background: Hsla::white().into(),
+            border_color: Hsla {
+                h: 0.0,
+                s: 1.0,
+                l: 0.5,
+                a: 0.5,
+            },
+            corner_radii: Corners::default(),
+            border_widths: Edges::all(ScaledPixels(2.0)),
+        });
+        let mut path = Path::new(point(px(10.0), px(10.0)));
+        path.line_to(point(px(50.0), px(10.0)));
+        path.line_to(point(px(50.0), px(50.0)));
+        path.content_mask = ContentMask {
+            bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(500.0), px(500.0))),
+        };
+        path.color = Hsla::white().into();
+        frame0.insert_primitive(path.scale(2.0));
+        frame0.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            color: Hsla::white(),
+            thickness: ScaledPixels(2.0),
+            wavy: false.into(),
+        });
+        frame0.insert_primitive(MonochromeSprite {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            color: Hsla::white(),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        frame0.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            color: Hsla::white(),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        frame0.insert_primitive(PolychromeSprite {
+            order: 0,
+            nearest_neighbor: false.into(),
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: mask,
+            corner_radii: Corners::default(),
+            tile,
+        });
+
+        // Nested opacity inside the cached range (e.g. a dimmed row at 0.5).
+        frame0.push_opacity(0.5);
+        frame0.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: mask,
+            background: Hsla::white().into(),
+            border_color: Hsla::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        });
+        frame0.pop_opacity();
+
+        let cached_end = frame0.len();
+        frame0.pop_opacity();
+
+        // Frame 0: outer 0.2 applied to all primitives, inner nested quad gets 0.2 * 0.5 = 0.1.
+        assert!((frame0.shadows[0].color.a - 0.16).abs() < 1e-5);
+        assert!((frame0.quads[0].background.as_solid().unwrap().a - 0.2).abs() < 1e-5);
+        assert!((frame0.quads[0].border_color.a - 0.1).abs() < 1e-5);
+        assert!((frame0.paths[0].color.as_solid().unwrap().a - 0.2).abs() < 1e-5);
+        assert!((frame0.underlines[0].color.a - 0.2).abs() < 1e-5);
+        assert!((frame0.monochrome_sprites[0].color.a - 0.2).abs() < 1e-5);
+        assert!((frame0.subpixel_sprites[0].color.a - 0.2).abs() < 1e-5);
+        assert!((frame0.polychrome_sprites[0].opacity - 0.2).abs() < 1e-5);
+        assert!((frame0.quads[1].background.as_solid().unwrap().a - 0.1).abs() < 1e-5);
+
+        // Frame 1: replay cached range with outer opacity = 0.8 -> NO baking from frame 0!
+        let mut frame1 = Scene::default();
+        frame1.push_opacity(0.8);
+        let replay_start = frame1.len();
+        frame1.replay(cached_start..cached_end, &frame0);
+        let replay_end = frame1.len();
+        frame1.pop_opacity();
+        assert_eq!(replay_end - replay_start, cached_end - cached_start);
+        assert!((frame1.shadows[0].color.a - 0.64).abs() < 1e-5);
+        assert!((frame1.quads[0].background.as_solid().unwrap().a - 0.8).abs() < 1e-5);
+        assert!((frame1.quads[0].border_color.a - 0.4).abs() < 1e-5);
+        assert!((frame1.paths[0].color.as_solid().unwrap().a - 0.8).abs() < 1e-5);
+        assert!((frame1.underlines[0].color.a - 0.8).abs() < 1e-5);
+        assert!((frame1.monochrome_sprites[0].color.a - 0.8).abs() < 1e-5);
+        assert!((frame1.subpixel_sprites[0].color.a - 0.8).abs() < 1e-5);
+        assert!((frame1.polychrome_sprites[0].opacity - 0.8).abs() < 1e-5);
+        assert!((frame1.quads[1].background.as_solid().unwrap().a - 0.4).abs() < 1e-5);
+
+        // Frame 2: replay from frame1 with outer opacity = 0.0 (exit animation).
+        let mut frame2 = Scene::default();
+        frame2.push_opacity(0.0);
+        let r2_start = frame2.len();
+        frame2.replay(replay_start..replay_end, &frame1);
+        let r2_end = frame2.len();
+        frame2.pop_opacity();
+        assert_eq!(frame2.shadows[0].color.a, 0.0);
+        assert_eq!(frame2.quads[0].background.as_solid().unwrap().a, 0.0);
+        assert_eq!(frame2.quads[0].border_color.a, 0.0);
+        assert_eq!(frame2.paths[0].color.as_solid().unwrap().a, 0.0);
+        assert_eq!(frame2.underlines[0].color.a, 0.0);
+        assert_eq!(frame2.monochrome_sprites[0].color.a, 0.0);
+        assert_eq!(frame2.subpixel_sprites[0].color.a, 0.0);
+        assert_eq!(frame2.polychrome_sprites[0].opacity, 0.0);
+        assert_eq!(frame2.quads[1].background.as_solid().unwrap().a, 0.0);
+
+        // Frame 3: replay from frame2 (which rendered at 0.0!) back to full 1.0 opacity.
+        let mut frame3 = Scene::default();
+        frame3.replay(r2_start..r2_end, &frame2);
+        assert!((frame3.shadows[0].color.a - 0.8).abs() < 1e-5);
+        assert!((frame3.quads[0].background.as_solid().unwrap().a - 1.0).abs() < 1e-5);
+        assert!((frame3.quads[0].border_color.a - 0.5).abs() < 1e-5);
+        assert!((frame3.paths[0].color.as_solid().unwrap().a - 1.0).abs() < 1e-5);
+        assert!((frame3.underlines[0].color.a - 1.0).abs() < 1e-5);
+        assert!((frame3.monochrome_sprites[0].color.a - 1.0).abs() < 1e-5);
+        assert!((frame3.subpixel_sprites[0].color.a - 1.0).abs() < 1e-5);
+        assert!((frame3.polychrome_sprites[0].opacity - 1.0).abs() < 1e-5);
+        assert!((frame3.quads[1].background.as_solid().unwrap().a - 0.5).abs() < 1e-5);
+
+        // Clamping: out-of-range and NaN opacity are safely clamped to [0.0, 1.0].
+        let mut clamped = Scene::default();
+        clamped.push_opacity(-0.5);
+        clamped.replay(r2_start..r2_end, &frame2);
+        clamped.pop_opacity();
+        assert_eq!(clamped.quads[0].background.as_solid().unwrap().a, 0.0);
+
+        let mut clamped_hi = Scene::default();
+        clamped_hi.push_opacity(2.5);
+        clamped_hi.replay(r2_start..r2_end, &frame2);
+        clamped_hi.pop_opacity();
+        assert!((clamped_hi.quads[0].background.as_solid().unwrap().a - 1.0).abs() < 1e-5);
+
+        let mut clamped_nan = Scene::default();
+        clamped_nan.push_opacity(f32::NAN);
+        clamped_nan.replay(r2_start..r2_end, &frame2);
+        clamped_nan.pop_opacity();
+        assert!((clamped_nan.quads[0].background.as_solid().unwrap().a - 1.0).abs() < 1e-5);
     }
 }

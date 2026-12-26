@@ -9,12 +9,14 @@ use cocoa::{
     appkit::{
         NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSApplication,
         NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular, NSControl as _,
-        NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSOpenPanel, NSSavePanel,
-        NSVisualEffectState, NSVisualEffectView, NSWindow,
+        NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType, NSMenu, NSMenuItem,
+        NSModalResponse, NSOpenPanel, NSSavePanel, NSVisualEffectState, NSVisualEffectView,
+        NSWindow,
     },
     base::{BOOL, NO, YES, id, nil, selector},
     foundation::{
-        NSArray, NSAutoreleasePool, NSBundle, NSInteger, NSProcessInfo, NSString, NSUInteger, NSURL,
+        NSArray, NSAutoreleasePool, NSBundle, NSInteger, NSPoint, NSProcessInfo, NSString,
+        NSUInteger, NSURL,
     },
 };
 use core_foundation::{
@@ -22,7 +24,7 @@ use core_foundation::{
     boolean::CFBoolean,
     data::CFData,
     dictionary::{CFDictionary, CFDictionaryRef, CFMutableDictionary},
-    runloop::CFRunLoopRun,
+    runloop::{CFRunLoopRun, CFRunLoopRunInMode, kCFRunLoopDefaultMode},
     string::{CFString, CFStringRef},
 };
 use ctor::ctor;
@@ -57,7 +59,7 @@ use std::{
     slice, str,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
 
@@ -67,6 +69,7 @@ const NSUTF8StringEncoding: NSUInteger = 4;
 const MAC_PLATFORM_IVAR: &str = "platform";
 static mut APP_CLASS: *const Class = ptr::null();
 static mut APP_DELEGATE_CLASS: *const Class = ptr::null();
+static REGISTERED_MAC_PLATFORM: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 #[ctor(unsafe)]
 unsafe fn build_classes() {
@@ -165,12 +168,27 @@ unsafe fn build_classes() {
 
 pub struct MacPlatform(Mutex<MacPlatformState>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacPlatformMode {
+    Blocking,
+    Embedded(EmbeddedLifecycle),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmbeddedLifecycle {
+    Ready,
+    Running,
+    Launched,
+    Terminated,
+}
+
 pub(crate) struct MacPlatformState {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
     headless: bool,
+    mode: MacPlatformMode,
     general_pasteboard: Pasteboard,
     find_pasteboard: Pasteboard,
     reopen: Option<Box<dyn FnMut()>>,
@@ -215,6 +233,7 @@ impl MacPlatform {
 
         Self(Mutex::new(MacPlatformState {
             headless,
+            mode: MacPlatformMode::Blocking,
             text_system,
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
@@ -239,6 +258,141 @@ impl MacPlatform {
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
         }))
+    }
+
+    /// Creates a platform whose AppKit event loop is driven by a foreign main loop.
+    ///
+    /// Call [`Platform::run`] once to launch GPUI, then call [`Self::pump_events`]
+    /// regularly from the macOS main thread.
+    pub fn new_embedded() -> Self {
+        assert_main_thread("MacPlatform::new_embedded");
+        let platform = Self::new(false);
+        platform.0.lock().mode = MacPlatformMode::Embedded(EmbeddedLifecycle::Ready);
+        platform
+    }
+
+    /// Processes pending AppKit work without waiting for new events.
+    ///
+    /// Returns `false` after the application receives its termination callback.
+    pub fn pump_events(&self) -> bool {
+        self.pump_events_status() != EmbeddedPumpStatus::Terminated
+    }
+
+    /// Processes pending AppKit work without waiting for new events and reports
+    /// whether the application terminated, drained the ready event queue, or
+    /// yielded early after hitting the per-pump time/count budget.
+    pub fn pump_events_status(&self) -> EmbeddedPumpStatus {
+        assert_main_thread("MacPlatform::pump_events");
+
+        {
+            let mut state = self.0.lock();
+            match &mut state.mode {
+                MacPlatformMode::Blocking => panic!("pump_events requires new_embedded"),
+                MacPlatformMode::Embedded(EmbeddedLifecycle::Ready) => {
+                    panic!("pump_events requires Platform::run first")
+                }
+                MacPlatformMode::Embedded(EmbeddedLifecycle::Running) => {
+                    panic!("pump_events must not run re-entrantly")
+                }
+                MacPlatformMode::Embedded(EmbeddedLifecycle::Launched) => {
+                    state.mode = MacPlatformMode::Embedded(EmbeddedLifecycle::Running);
+                }
+                MacPlatformMode::Embedded(EmbeddedLifecycle::Terminated) => {
+                    return EmbeddedPumpStatus::Terminated;
+                }
+            }
+        }
+
+        let more_pending = unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let more = pump_app_nonblocking();
+            pool.drain();
+            more
+        };
+
+        if !self.finish_embedded_run() {
+            EmbeddedPumpStatus::Terminated
+        } else if more_pending {
+            EmbeddedPumpStatus::MorePending
+        } else {
+            EmbeddedPumpStatus::Drained
+        }
+    }
+
+    fn finish_embedded_run(&self) -> bool {
+        let mut state = self.0.lock();
+        match state.mode {
+            MacPlatformMode::Embedded(EmbeddedLifecycle::Running) => {
+                state.mode = MacPlatformMode::Embedded(EmbeddedLifecycle::Launched);
+                true
+            }
+            MacPlatformMode::Embedded(EmbeddedLifecycle::Terminated) => false,
+            _ => unreachable!("embedded event loop returned from an invalid state"),
+        }
+    }
+
+    fn is_registered_with_appkit(&self) -> bool {
+        matches!(
+            self.0.lock().mode,
+            MacPlatformMode::Embedded(EmbeddedLifecycle::Running)
+                | MacPlatformMode::Embedded(EmbeddedLifecycle::Launched)
+                | MacPlatformMode::Embedded(EmbeddedLifecycle::Terminated)
+        )
+    }
+
+    unsafe fn register_with_appkit(&self, app: id, app_delegate: id) {
+        unsafe {
+            let self_ptr = self as *const Self as *const c_void;
+            (*app).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
+            (*app_delegate).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
+            REGISTERED_MAC_PLATFORM.store(self_ptr as *mut c_void, Ordering::Release);
+        }
+    }
+
+    // Embedded run() returns while AppKit still holds these pointers.
+    unsafe fn clear_appkit_registration(&self) {
+        unsafe {
+            let self_ptr = self as *const Self as *mut c_void;
+            let _ = REGISTERED_MAC_PLATFORM.compare_exchange(
+                self_ptr,
+                ptr::null_mut(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+
+            if APP_CLASS.is_null() {
+                return;
+            }
+
+            let app: id = msg_send![APP_CLASS, sharedApplication];
+            if app == nil {
+                return;
+            }
+
+            let app_platform: *mut c_void = *(*app).get_ivar(MAC_PLATFORM_IVAR);
+            if app_platform == self_ptr {
+                (*app).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+            }
+
+            let delegate = NSWindow::delegate(app);
+            if delegate == nil {
+                return;
+            }
+
+            let delegate_platform: *mut c_void = *(*delegate).get_ivar(MAC_PLATFORM_IVAR);
+            if delegate_platform != self_ptr {
+                return;
+            }
+
+            let notification_center: id = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![notification_center, removeObserver: delegate];
+
+            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let workspace_center: id = msg_send![workspace, notificationCenter];
+            let _: () = msg_send![workspace_center, removeObserver: delegate];
+
+            (*delegate).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+        }
     }
 
     unsafe fn create_menu_bar(
@@ -475,6 +629,141 @@ impl MacPlatform {
     }
 }
 
+fn assert_main_thread(operation: &str) {
+    let is_main_thread: BOOL = unsafe { msg_send![class!(NSThread), isMainThread] };
+    assert_eq!(
+        is_main_thread, YES,
+        "{operation} must run on the macOS main thread"
+    );
+}
+
+/// Outcome of a single non-blocking `MacPlatform::pump_events_status` call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EmbeddedPumpStatus {
+    /// Application received its termination callback.
+    Terminated,
+    /// Ready AppKit events were drained within budget.
+    Drained,
+    /// Stopped early at the per-pump time or count budget; more AppKit events
+    /// may still be queued and should be drained on the next host turn.
+    MorePending,
+}
+
+pub(crate) fn perf_jank_threshold_ms() -> f64 {
+    static THRESHOLD_MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *THRESHOLD_MS.get_or_init(|| match std::env::var("OLOID_PERF").as_deref() {
+        Ok("1") | Ok("true") | Ok("TRUE") => 16.0,
+        _ => 32.0,
+    })
+}
+
+unsafe fn pump_app_nonblocking() -> bool {
+    // Cap how long a single non-blocking pump drains AppKit events so bursts
+    // under load cannot starve the embedded host's timers or event callbacks.
+    const PUMP_EVENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+    const PUMP_MAX_EVENTS: usize = 256;
+
+    unsafe {
+        // NSApplication::run sleeps until the next display-link wake, which
+        // blocks embedded hosts. Drain only work that is ready now.
+        let started = std::time::Instant::now();
+        let app: id = msg_send![APP_CLASS, sharedApplication];
+        let distant_past: id = msg_send![class!(NSDate), distantPast];
+        let mode = kCFRunLoopDefaultMode as id;
+
+        let mut more_pending = false;
+        let mut ev_cnt: usize = 0;
+        let mut next_ns: u64 = 0;
+        let mut send_ns: u64 = 0;
+        for i in 0..PUMP_MAX_EVENTS {
+            if i > 0 && started.elapsed() >= PUMP_EVENT_BUDGET {
+                more_pending = true;
+                break;
+            }
+            let tn0 = std::time::Instant::now();
+            let event: id = msg_send![app,
+                nextEventMatchingMask: NSUInteger::MAX
+                untilDate: distant_past
+                inMode: mode
+                dequeue: YES
+            ];
+            next_ns += tn0.elapsed().as_nanos() as u64;
+            if event == nil {
+                break;
+            }
+            ev_cnt += 1;
+            let ts0 = std::time::Instant::now();
+            let _: () = msg_send![app, sendEvent: event];
+            send_ns += ts0.elapsed().as_nanos() as u64;
+            if i + 1 == PUMP_MAX_EVENTS {
+                more_pending = true;
+            }
+        }
+        let _: () = msg_send![app, updateWindows];
+        let tr0 = std::time::Instant::now();
+        if !more_pending && started.elapsed() < PUMP_EVENT_BUDGET {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1);
+        }
+        let rl_ns = tr0.elapsed().as_nanos() as u64;
+        let tot_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if tot_ms >= perf_jank_threshold_ms() {
+            log::warn!(
+                "perf_jank bucket=macos_pump tot={:.1}ms ev={} next={:.1}ms send={:.1}ms rl={:.1}ms more={}",
+                tot_ms,
+                ev_cnt,
+                next_ns as f64 / 1e6,
+                send_ns as f64 / 1e6,
+                rl_ns as f64 / 1e6,
+                more_pending,
+            );
+        }
+        more_pending
+    }
+}
+
+unsafe fn post_wake_event() {
+    unsafe {
+        let app: id = msg_send![APP_CLASS, sharedApplication];
+        let event = <id as NSEvent>::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+            nil,
+            NSEventType::NSApplicationDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            nil,
+            NSEventSubtype::NSWindowExposedEventType,
+            0,
+            0,
+        );
+        if event.is_null() {
+            log::error!("failed to create AppKit wake event");
+        } else {
+            app.postEvent_atStart_(event, YES);
+        }
+    }
+}
+
+unsafe fn stop_app_immediately() {
+    unsafe {
+        let app: id = msg_send![APP_CLASS, sharedApplication];
+        app.stop_(nil);
+
+        // NSApplication only observes stop after receiving another event.
+        post_wake_event();
+    }
+}
+
+impl Drop for MacPlatform {
+    fn drop(&mut self) {
+        if !self.is_registered_with_appkit() {
+            return;
+        }
+        assert_main_thread("MacPlatform::drop");
+        unsafe { self.clear_appkit_registration() }
+    }
+}
+
 impl Platform for MacPlatform {
     fn background_executor(&self) -> BackgroundExecutor {
         self.0.lock().background_executor.clone()
@@ -490,6 +779,15 @@ impl Platform for MacPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
+        let embedded = match state.mode {
+            MacPlatformMode::Blocking => false,
+            MacPlatformMode::Embedded(EmbeddedLifecycle::Ready) => {
+                assert_main_thread("embedded MacPlatform::run");
+                state.mode = MacPlatformMode::Embedded(EmbeddedLifecycle::Running);
+                true
+            }
+            MacPlatformMode::Embedded(_) => panic!("embedded MacPlatform can only run once"),
+        };
         if state.headless {
             drop(state);
             on_finish_launching();
@@ -504,16 +802,17 @@ impl Platform for MacPlatform {
             let app_delegate: id = msg_send![APP_DELEGATE_CLASS, new];
             app.setDelegate_(app_delegate);
 
-            let self_ptr = self as *const Self as *const c_void;
-            (*app).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
-            (*app_delegate).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
+            self.register_with_appkit(app, app_delegate);
 
             let pool = NSAutoreleasePool::new(nil);
             app.run();
             pool.drain();
 
-            (*app).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
-            (*NSWindow::delegate(app)).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+            if embedded {
+                self.finish_embedded_run();
+            } else {
+                self.clear_appkit_registration();
+            }
         }
     }
 
@@ -1253,11 +1552,24 @@ unsafe fn path_from_objc(path: id) -> PathBuf {
     PathBuf::from(path)
 }
 
-unsafe fn get_mac_platform(object: &mut Object) -> &MacPlatform {
+unsafe fn get_mac_platform(object: &mut Object) -> Option<&MacPlatform> {
     unsafe {
         let platform_ptr: *mut c_void = *object.get_ivar(MAC_PLATFORM_IVAR);
-        assert!(!platform_ptr.is_null());
-        &*(platform_ptr as *const MacPlatform)
+        if platform_ptr.is_null() {
+            None
+        } else {
+            Some(&*(platform_ptr as *const MacPlatform))
+        }
+    }
+}
+
+fn registered_mac_platform<'a>(context: *mut c_void) -> Option<&'a MacPlatform> {
+    let registered = REGISTERED_MAC_PLATFORM.load(Ordering::Acquire);
+    if registered.is_null() || registered != context {
+        None
+    } else {
+        // SAFETY: Drop nulls REGISTERED_MAC_PLATFORM before freeing MacPlatform.
+        Some(unsafe { &*(registered as *const MacPlatform) })
     }
 }
 
@@ -1301,17 +1613,25 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
         ];
 
         let observer = this as *mut Object as id;
-        let platform = get_mac_platform(this);
-        let callback = {
+        let Some(platform) = get_mac_platform(this) else {
+            return;
+        };
+        let (callback, embedded) = {
             let mut state = platform.0.lock();
             if state.on_system_wake.is_some() && !state.system_wake_observer_registered {
                 register_system_wake_observer(observer);
                 state.system_wake_observer_registered = true;
             }
-            state.finish_launching.take()
+            (
+                state.finish_launching.take(),
+                matches!(state.mode, MacPlatformMode::Embedded(_)),
+            )
         };
         if let Some(callback) = callback {
             callback();
+        }
+        if embedded {
+            stop_app_immediately();
         }
     }
 }
@@ -1332,7 +1652,9 @@ unsafe fn register_system_wake_observer(observer: id) {
 
 extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_windows: bool) {
     if !has_open_windows {
-        let platform = unsafe { get_mac_platform(this) };
+        let Some(platform) = (unsafe { get_mac_platform(this) }) else {
+            return;
+        };
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.reopen.take() {
             drop(lock);
@@ -1343,8 +1665,13 @@ extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_wi
 }
 
 extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
-    let platform = unsafe { get_mac_platform(this) };
+    let Some(platform) = (unsafe { get_mac_platform(this) }) else {
+        return;
+    };
     let mut lock = platform.0.lock();
+    if matches!(lock.mode, MacPlatformMode::Embedded(_)) {
+        lock.mode = MacPlatformMode::Embedded(EmbeddedLifecycle::Terminated);
+    }
     if let Some(mut callback) = lock.quit.take() {
         drop(lock);
         callback();
@@ -1353,7 +1680,9 @@ extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
 }
 
 extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {
-    let platform = unsafe { get_mac_platform(this) };
+    let Some(platform) = (unsafe { get_mac_platform(this) }) else {
+        return;
+    };
     let mut lock = platform.0.lock();
     let keyboard_layout = MacKeyboardLayout::new();
     lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
@@ -1372,14 +1701,18 @@ extern "C" fn on_thermal_state_change(this: &mut Object, _: Sel, _: id) {
     // Defer to the next run loop iteration to avoid re-entrant borrows of the App RefCell,
     // as NSNotificationCenter delivers this notification synchronously and it may fire while
     // the App is already borrowed (same pattern as quit() above).
-    let platform = unsafe { get_mac_platform(this) };
+    let Some(platform) = (unsafe { get_mac_platform(this) }) else {
+        return;
+    };
     let platform_ptr = platform as *const MacPlatform as *mut c_void;
     unsafe {
         DispatchQueue::main().exec_async_f(platform_ptr, on_thermal_state_change);
     }
 
     extern "C" fn on_thermal_state_change(context: *mut c_void) {
-        let platform = unsafe { &*(context as *const MacPlatform) };
+        let Some(platform) = registered_mac_platform(context) else {
+            return;
+        };
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.on_thermal_state_change.take() {
             drop(lock);
@@ -1394,8 +1727,9 @@ extern "C" fn on_thermal_state_change(this: &mut Object, _: Sel, _: id) {
 }
 
 extern "C" fn on_system_wake(this: &mut Object, _: Sel, _: id) {
-    // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
-    let platform = unsafe { get_mac_platform(this) };
+    let Some(platform) = (unsafe { get_mac_platform(this) }) else {
+        return;
+    };
     let platform_ptr = platform as *const MacPlatform as *mut c_void;
     // SAFETY: platform lives for the process lifetime while callbacks are registered.
     unsafe {
@@ -1403,8 +1737,9 @@ extern "C" fn on_system_wake(this: &mut Object, _: Sel, _: id) {
     }
 
     extern "C" fn on_system_wake(context: *mut c_void) {
-        // SAFETY: context is the MacPlatform pointer queued above.
-        let platform = unsafe { &*(context as *const MacPlatform) };
+        let Some(platform) = registered_mac_platform(context) else {
+            return;
+        };
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.on_system_wake.take() {
             drop(lock);
@@ -1429,7 +1764,9 @@ extern "C" fn open_urls(this: &mut Object, _: Sel, _: id, urls: id) {
             })
             .collect::<Vec<_>>()
     };
-    let platform = unsafe { get_mac_platform(this) };
+    let Some(platform) = (unsafe { get_mac_platform(this) }) else {
+        return;
+    };
     let mut lock = platform.0.lock();
     if let Some(mut callback) = lock.open_urls.take() {
         drop(lock);
@@ -1440,7 +1777,9 @@ extern "C" fn open_urls(this: &mut Object, _: Sel, _: id, urls: id) {
 
 extern "C" fn handle_menu_item(this: &mut Object, _: Sel, item: id) {
     unsafe {
-        let platform = get_mac_platform(this);
+        let Some(platform) = get_mac_platform(this) else {
+            return;
+        };
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.menu_command.take() {
             let tag: NSInteger = msg_send![item, tag];
@@ -1458,7 +1797,9 @@ extern "C" fn handle_menu_item(this: &mut Object, _: Sel, item: id) {
 extern "C" fn validate_menu_item(this: &mut Object, _: Sel, item: id) -> bool {
     unsafe {
         let mut result = false;
-        let platform = get_mac_platform(this);
+        let Some(platform) = get_mac_platform(this) else {
+            return false;
+        };
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.validate_menu_command.take() {
             let tag: NSInteger = msg_send![item, tag];
@@ -1480,7 +1821,9 @@ extern "C" fn validate_menu_item(this: &mut Object, _: Sel, item: id) -> bool {
 
 extern "C" fn menu_will_open(this: &mut Object, _: Sel, _: id) {
     unsafe {
-        let platform = get_mac_platform(this);
+        let Some(platform) = get_mac_platform(this) else {
+            return;
+        };
         let mut lock = platform.0.lock();
         if let Some(mut callback) = lock.will_open_menu.take() {
             drop(lock);
@@ -1492,7 +1835,9 @@ extern "C" fn menu_will_open(this: &mut Object, _: Sel, _: id) {
 
 extern "C" fn handle_dock_menu(this: &mut Object, _: Sel, _: id) -> id {
     unsafe {
-        let platform = get_mac_platform(this);
+        let Some(platform) = get_mac_platform(this) else {
+            return nil;
+        };
         let state = platform.0.lock();
         if let Some(id) = state.dock_menu {
             id

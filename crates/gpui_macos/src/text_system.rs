@@ -46,7 +46,15 @@ use pathfinder_geometry::{
     vector::Vector2F,
 };
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, sync::Arc, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    char,
+    convert::TryFrom,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::open_type::apply_features_and_fallbacks;
 
@@ -216,17 +224,33 @@ impl PlatformTextSystem for MacTextSystem {
     }
 
     fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
-        // When font smoothing is enabled, CoreGraphics thickens glyph strokes by an amount that
-        // depends on the foreground color's luminance. We replicate the logic used by CoreGraphics
-        // to select between the different levels of dilation.
-        if !font_smoothing_allowed_by_user() {
+        // `0` selects un-smoothed antialiased rasterization (`shouldSmoothFonts = false`);
+        // `1..=5` select CoreGraphics luminance-based smoothing levels `0..=4` so toggling
+        // `set_font_smoothing_enabled` never collides in the sprite atlas cache, even for
+        // dark text on a light background (`level == 0`).
+        if !font_smoothing_enabled() || !font_smoothing_allowed_by_user() {
             return 0;
         }
         let rgba: Rgba = color.into();
         let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
         let level = ((4.0 * luminance) + 0.5).floor() as i32;
-        level.clamp(0, 4) as u8
+        (level.clamp(0, 4) + 1) as u8
     }
+}
+
+static FONT_SMOOTHING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enable or disable macOS CoreGraphics font smoothing (luminance-based stroke dilation).
+///
+/// When disabled (`false`), glyphs are rasterized with grayscale antialiasing only
+/// (`CGContextSetShouldSmoothFonts(cx, false)`), matching WebKit/Chromium's
+/// `-webkit-font-smoothing: antialiased`.
+pub fn set_font_smoothing_enabled(enabled: bool) {
+    FONT_SMOOTHING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn font_smoothing_enabled() -> bool {
+    FONT_SMOOTHING_ENABLED.load(Ordering::Relaxed)
 }
 
 fn font_smoothing_allowed_by_user() -> bool {
@@ -499,12 +523,17 @@ impl MacTextSystemState {
             cx.set_allows_font_subpixel_quantization(false);
             cx.set_should_subpixel_quantize_fonts(false);
 
-            if params.dilation > 0 {
-                let luminance = params.dilation as f64 * 0.25;
-                cx.set_should_smooth_fonts(true);
-                cx.set_gray_fill_color(luminance, 1.0);
-            } else {
-                cx.set_gray_fill_color(0.0, 1.0);
+            if !params.is_emoji {
+                if params.dilation > 0 {
+                    let luminance = (params.dilation - 1) as f64 * 0.25;
+                    cx.set_allows_font_smoothing(true);
+                    cx.set_should_smooth_fonts(true);
+                    cx.set_gray_fill_color(luminance, 1.0);
+                } else {
+                    cx.set_allows_font_smoothing(false);
+                    cx.set_should_smooth_fonts(false);
+                    cx.set_gray_fill_color(0.0, 1.0);
+                }
             }
             self.fonts[params.font_id.0]
                 .native_font()

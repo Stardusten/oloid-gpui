@@ -484,6 +484,112 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_by_hash_index: usize,
 }
 
+impl LineLayoutIndex {
+    pub(crate) fn matches_range_len(
+        old_range: &Range<Self>,
+        new_start: &Self,
+        new_end: &Self,
+    ) -> bool {
+        fn field_matches(
+            old_start: usize,
+            old_end: usize,
+            new_start: usize,
+            new_end: usize,
+        ) -> bool {
+            old_start <= old_end
+                && new_start <= new_end
+                && (new_end - new_start) == (old_end - old_start)
+        }
+
+        field_matches(
+            old_range.start.lines_index,
+            old_range.end.lines_index,
+            new_start.lines_index,
+            new_end.lines_index,
+        ) && field_matches(
+            old_range.start.wrapped_lines_index,
+            old_range.end.wrapped_lines_index,
+            new_start.wrapped_lines_index,
+            new_end.wrapped_lines_index,
+        ) && field_matches(
+            old_range.start.lines_by_hash_index,
+            old_range.end.lines_by_hash_index,
+            new_start.lines_by_hash_index,
+            new_end.lines_by_hash_index,
+        ) && field_matches(
+            old_range.start.wrapped_lines_by_hash_index,
+            old_range.end.wrapped_lines_by_hash_index,
+            new_start.wrapped_lines_by_hash_index,
+            new_end.wrapped_lines_by_hash_index,
+        )
+    }
+
+    pub(crate) fn relocate_range(
+        inner: &Range<Self>,
+        old_outer: &Range<Self>,
+        new_outer_start: &Self,
+    ) -> Option<Range<Self>> {
+        fn relocate_field(
+            inner_start: usize,
+            inner_end: usize,
+            old_start: usize,
+            old_end: usize,
+            new_start: usize,
+        ) -> Option<(usize, usize)> {
+            if old_start <= inner_start && inner_start <= inner_end && inner_end <= old_end {
+                let relocated_start = new_start.checked_add(inner_start - old_start)?;
+                let relocated_end = new_start.checked_add(inner_end - old_start)?;
+                Some((relocated_start, relocated_end))
+            } else {
+                None
+            }
+        }
+
+        let (lines_start, lines_end) = relocate_field(
+            inner.start.lines_index,
+            inner.end.lines_index,
+            old_outer.start.lines_index,
+            old_outer.end.lines_index,
+            new_outer_start.lines_index,
+        )?;
+        let (wrapped_start, wrapped_end) = relocate_field(
+            inner.start.wrapped_lines_index,
+            inner.end.wrapped_lines_index,
+            old_outer.start.wrapped_lines_index,
+            old_outer.end.wrapped_lines_index,
+            new_outer_start.wrapped_lines_index,
+        )?;
+        let (hash_start, hash_end) = relocate_field(
+            inner.start.lines_by_hash_index,
+            inner.end.lines_by_hash_index,
+            old_outer.start.lines_by_hash_index,
+            old_outer.end.lines_by_hash_index,
+            new_outer_start.lines_by_hash_index,
+        )?;
+        let (wrapped_hash_start, wrapped_hash_end) = relocate_field(
+            inner.start.wrapped_lines_by_hash_index,
+            inner.end.wrapped_lines_by_hash_index,
+            old_outer.start.wrapped_lines_by_hash_index,
+            old_outer.end.wrapped_lines_by_hash_index,
+            new_outer_start.wrapped_lines_by_hash_index,
+        )?;
+
+        Some(
+            Self {
+                lines_index: lines_start,
+                wrapped_lines_index: wrapped_start,
+                lines_by_hash_index: hash_start,
+                wrapped_lines_by_hash_index: wrapped_hash_start,
+            }..Self {
+                lines_index: lines_end,
+                wrapped_lines_index: wrapped_end,
+                lines_by_hash_index: hash_end,
+                wrapped_lines_by_hash_index: wrapped_hash_end,
+            },
+        )
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
         Self {
@@ -507,33 +613,49 @@ impl LineLayoutCache {
         let mut previous_frame = &mut *self.previous_frame.lock();
         let mut current_frame = &mut *self.current_frame.write();
 
-        for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
+        let lines_end = range.end.lines_index.min(previous_frame.used_lines.len());
+        let lines_start = range.start.lines_index.min(lines_end);
+        for key in &previous_frame.used_lines[lines_start..lines_end] {
             if let Some((key, line)) = previous_frame.lines.remove_entry(key) {
                 current_frame.lines.insert(key, line);
             }
             current_frame.used_lines.push(key.clone());
         }
 
-        for key in &previous_frame.used_wrapped_lines
-            [range.start.wrapped_lines_index..range.end.wrapped_lines_index]
-        {
+        let wrapped_lines_end = range
+            .end
+            .wrapped_lines_index
+            .min(previous_frame.used_wrapped_lines.len());
+        let wrapped_lines_start = range.start.wrapped_lines_index.min(wrapped_lines_end);
+        for key in &previous_frame.used_wrapped_lines[wrapped_lines_start..wrapped_lines_end] {
             if let Some((key, line)) = previous_frame.wrapped_lines.remove_entry(key) {
                 current_frame.wrapped_lines.insert(key, line);
             }
             current_frame.used_wrapped_lines.push(key.clone());
         }
 
-        for key in &previous_frame.used_lines_by_hash
-            [range.start.lines_by_hash_index..range.end.lines_by_hash_index]
-        {
+        let lines_by_hash_end = range
+            .end
+            .lines_by_hash_index
+            .min(previous_frame.used_lines_by_hash.len());
+        let lines_by_hash_start = range.start.lines_by_hash_index.min(lines_by_hash_end);
+        for key in &previous_frame.used_lines_by_hash[lines_by_hash_start..lines_by_hash_end] {
             if let Some((key, line)) = previous_frame.lines_by_hash.remove_entry(key) {
                 current_frame.lines_by_hash.insert(key, line);
             }
             current_frame.used_lines_by_hash.push(key.clone());
         }
 
+        let wrapped_lines_by_hash_end = range
+            .end
+            .wrapped_lines_by_hash_index
+            .min(previous_frame.used_wrapped_lines_by_hash.len());
+        let wrapped_lines_by_hash_start = range
+            .start
+            .wrapped_lines_by_hash_index
+            .min(wrapped_lines_by_hash_end);
         for key in &previous_frame.used_wrapped_lines_by_hash
-            [range.start.wrapped_lines_by_hash_index..range.end.wrapped_lines_by_hash_index]
+            [wrapped_lines_by_hash_start..wrapped_lines_by_hash_end]
         {
             if let Some((key, line)) = previous_frame.wrapped_lines_by_hash.remove_entry(key) {
                 current_frame.wrapped_lines_by_hash.insert(key, line);

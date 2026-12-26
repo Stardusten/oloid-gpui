@@ -22,8 +22,9 @@ use crate::{
     IntoElement, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent,
     LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, Task, TooltipId, Visibility, Window, WindowControlArea, point, px,
+    PinchEvent, Pixels, Point, Render, ScrollLatch, ScrollLatchAxes, ScrollLatchTarget,
+    ScrollWheelEvent, SharedString, Size, Style, StyleRefinement, Styled, Task, TooltipId,
+    Visibility, Window, WindowControlArea, point, px,
     size,
 };
 use collections::HashMap;
@@ -750,6 +751,26 @@ pub trait InteractiveElement: Sized {
         Stateful { element: self }
     }
 
+    /// Observe this element's own bounds every time it is painted.
+    ///
+    /// Unlike `Div::on_children_prepainted`, this needs no extra wrapper element,
+    /// so it can record the bounds of a leaf such as an image or an SVG without
+    /// changing how that leaf participates in layout.
+    ///
+    /// It reports from paint rather than prepaint because prepaint is
+    /// speculative: `List::prepaint` prepaints a range of rows, and can then roll
+    /// the window back through `Window::transact` and prepaint a different range.
+    /// A listener that ran in prepaint would keep the bounds of a row that is not
+    /// on screen. It does not fire for an element whose style is
+    /// `Visibility::Hidden`, which paints nothing.
+    fn on_painted(
+        mut self,
+        listener: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().paint_bounds_listener = Some(Box::new(listener));
+        self
+    }
+
     /// Track the focus state of the given focus handle on this element.
     /// If the focus handle is focused by the application, this element will
     /// apply its focused styles.
@@ -839,6 +860,17 @@ pub trait InteractiveElement: Sized {
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().on_mouse_down(button, listener);
+        self
+    }
+
+    /// Capture the pointer on left mouse down so move and up keep targeting this
+    /// element after the pointer leaves its bounds. Released on mouse up, or when
+    /// this element is not painted.
+    fn capture_pointer(mut self) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().capture_pointer = true;
         self
     }
 
@@ -2045,6 +2077,7 @@ pub struct Interactivity {
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    pub(crate) scroll_max: Point<Pixels>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
@@ -2082,7 +2115,9 @@ pub struct Interactivity {
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
+    pub(crate) paint_bounds_listener: Option<Box<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>>,
     pub(crate) hitbox_behavior: HitboxBehavior,
+    pub(crate) capture_pointer: bool,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
@@ -2305,6 +2340,11 @@ impl Interactivity {
             || self.tracked_focus_handle.is_some()
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
+            // `.active(..)` reads `clicked_state`, which `paint_mouse_listeners` only
+            // maintains when a hitbox exists. Without this, an active style silently
+            // did nothing unless the element also had a click listener or a hover style.
+            || self.active_style.is_some()
+            || self.group_active_style.is_some()
             || self.hover_listener.is_some()
             || !self.mouse_up_listeners.is_empty()
             || !self.mouse_pressure_listeners.is_empty()
@@ -2319,11 +2359,12 @@ impl Interactivity {
             || !self.drop_listeners.is_empty()
             || !self.drag_over_styles.is_empty()
             || self.tooltip_builder.is_some()
+            || self.capture_pointer
             || window.is_inspector_picking(cx)
     }
 
     fn clamp_scroll_position(
-        &self,
+        &mut self,
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
@@ -2358,6 +2399,7 @@ impl Interactivity {
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
+            self.scroll_max = scroll_max;
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -2376,6 +2418,7 @@ impl Interactivity {
 
             *scroll_offset
         } else {
+            self.scroll_max = Point::default();
             Point::default()
         }
     }
@@ -2412,13 +2455,17 @@ impl Interactivity {
                     window
                         .next_frame
                         .debug_bounds
-                        .insert(debug_selector.clone(), bounds);
+                        .insert(debug_selector.clone(), window.scale_bounds(bounds));
                 }
 
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
                     return ((), element_state);
+                }
+
+                if let Some(listener) = self.paint_bounds_listener.take() {
+                    listener(bounds, window, cx);
                 }
 
                 let mut tab_group = None;
@@ -2471,13 +2518,17 @@ impl Interactivity {
                                                 );
                                             }
 
+                                            // Register the default scroll handler before explicit mouse/wheel
+                                            // listeners on this element so that in the bubble phase (reverse
+                                            // registration order) an element's own `on_scroll_wheel` runs
+                                            // first, while consuming a scroll stops propagation to ancestors.
+                                            self.paint_scroll_listener(hitbox, &style, window, cx);
                                             self.paint_mouse_listeners(
                                                 hitbox,
                                                 element_state.as_mut(),
                                                 window,
                                                 cx,
                                             );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
                                         }
 
                                         self.paint_keyboard_listeners(window, cx);
@@ -2676,6 +2727,18 @@ impl Interactivity {
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 listener(event, phase, &hitbox, window, cx);
             })
+        }
+
+        if self.capture_pointer {
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hitbox.is_hovered(window)
+                {
+                    window.capture_pointer(hitbox.id);
+                }
+            });
         }
 
         for listener in self.mouse_up_listeners.drain(..) {
@@ -3200,7 +3263,13 @@ impl Interactivity {
         _cx: &mut App,
     ) {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
+            let latch_target = ScrollLatchTarget::Div(Rc::as_ptr(&scroll_offset) as usize);
+            let latch_axes = ScrollLatchAxes {
+                x: style.overflow.x == Overflow::Scroll,
+                y: style.overflow.y == Overflow::Scroll,
+            };
             let ongoing_scroll = self.ongoing_scroll.clone();
+            let scroll_max = self.scroll_max;
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
@@ -3208,50 +3277,81 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let latched_to_self = match window.scroll_latch_for(latch_target) {
+                    ScrollLatch::LatchedToSelf => true,
+                    ScrollLatch::Unlatched => {
+                        if !hitbox.should_handle_scroll(window) {
+                            return;
+                        }
+                        false
+                    }
+                    ScrollLatch::LatchedToOther | ScrollLatch::Blocked => return,
+                };
 
-                    if restrict_scroll_to_axis
-                        && event.delta.precise()
-                        && let Some(ongoing_scroll) = &ongoing_scroll
+                let mut scroll_offset = scroll_offset.borrow_mut();
+                let old_scroll_offset = *scroll_offset;
+                let mut delta = event.delta.pixel_delta(line_height);
+
+                if restrict_scroll_to_axis
+                    && event.delta.precise()
+                    && let Some(ongoing_scroll) = &ongoing_scroll
+                {
+                    ongoing_scroll
+                        .borrow_mut()
+                        .filter(&mut delta, event.touch_phase);
+                }
+
+                let mut delta_x = match overflow.x {
+                    Overflow::Scroll if !delta.x.is_zero() => delta.x,
+                    Overflow::Scroll
+                        if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
                     {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
+                        delta.y
                     }
-
-                    let mut delta_x = match overflow.x {
-                        Overflow::Scroll if !delta.x.is_zero() => delta.x,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
-                        {
-                            delta.y
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    let mut delta_y = match overflow.y {
-                        Overflow::Scroll if !delta.y.is_zero() => delta.y,
-                        Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
-                        {
-                            delta.x
-                        }
-                        _ => Pixels::ZERO,
-                    };
-                    if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
-                        if delta_x.abs() > delta_y.abs() {
-                            delta_y = Pixels::ZERO;
-                        } else {
-                            delta_x = Pixels::ZERO;
-                        }
+                    _ => Pixels::ZERO,
+                };
+                let mut delta_y = match overflow.y {
+                    Overflow::Scroll if !delta.y.is_zero() => delta.y,
+                    Overflow::Scroll
+                        if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
+                    {
+                        delta.x
                     }
-                    scroll_offset.y += delta_y;
-                    scroll_offset.x += delta_x;
-                    if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
+                    _ => Pixels::ZERO,
+                };
+                if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
+                    if delta_x.abs() > delta_y.abs() {
+                        delta_y = Pixels::ZERO;
+                    } else {
+                        delta_x = Pixels::ZERO;
                     }
+                }
+                let next_x = if delta_x.is_zero() {
+                    old_scroll_offset.x
+                } else {
+                    (old_scroll_offset.x + delta_x).clamp(-scroll_max.x, px(0.))
+                };
+                let next_y = if delta_y.is_zero() {
+                    old_scroll_offset.y
+                } else {
+                    (old_scroll_offset.y + delta_y).clamp(-scroll_max.y, px(0.))
+                };
+                if next_x != old_scroll_offset.x || next_y != old_scroll_offset.y {
+                    scroll_offset.x = next_x;
+                    scroll_offset.y = next_y;
+                    cx.notify(current_view);
+                    if latched_to_self {
+                        window.touch_scroll_latch(latch_target, event);
+                    } else {
+                        window.latch_scroll_target(latch_target, event, latch_axes);
+                    }
+                    cx.stop_propagation();
+                } else if latched_to_self {
+                    window.touch_scroll_latch(latch_target, event);
+                    cx.stop_propagation();
                 }
             });
         }
@@ -4248,10 +4348,13 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, MouseMoveEvent,
-        TestAppContext, canvas, util::FluentBuilder as _,
+        AnyWindowHandle, AppContext as _, Context, InputEvent, Keystroke, Modifiers, MouseMoveEvent,
+        TestAppContext, canvas, svg, util::FluentBuilder as _,
     };
-    use std::{cell::Cell, rc::Weak};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Weak,
+    };
 
     struct GroupHoverTestView {
         render_count: Rc<Cell<usize>>,
@@ -4467,6 +4570,203 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true]);
+    }
+
+    struct ActiveStyleTestView {
+        painted_width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for ActiveStyleTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let painted_width = self.painted_width.clone();
+            div().relative().size_full().child(
+                div()
+                    .id("active-target")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(px(10.))
+                    .active(|style| style.size(px(20.)))
+                    .child(canvas(
+                        move |bounds, _, _| painted_width.set(bounds.size.width),
+                        |_, _, _, _| {},
+                    )),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn active_styles_apply_without_a_click_listener(cx: &mut TestAppContext) {
+        let painted_width = Rc::new(Cell::new(px(0.)));
+        let window = cx.add_window({
+            let painted_width = painted_width.clone();
+            move |_, _| ActiveStyleTestView { painted_width }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let mouse_position = point(px(5.), px(5.));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(mouse_position, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(painted_width.get(), px(10.));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: mouse_position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(painted_width.get(), px(20.));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: mouse_position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(painted_width.get(), px(10.));
+    }
+
+    struct PaintedBoundsTestView {
+        hidden: bool,
+        recorded: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for PaintedBoundsTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let recorded = self.recorded.clone();
+            div().relative().size_full().child(
+                svg()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(8.))
+                    .size(px(16.))
+                    .when(self.hidden, |this| this.invisible())
+                    .on_painted(move |bounds, _, _| recorded.borrow_mut().push(bounds)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn on_painted_reports_the_bounds_of_a_leaf_element(cx: &mut TestAppContext) {
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let recorded = recorded.clone();
+            move |_, _| PaintedBoundsTestView {
+                hidden: false,
+                recorded,
+            }
+        });
+        let any_window = AnyWindowHandle::from(window);
+
+        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        // A draw can repaint, so only the reported geometry is asserted here,
+        // not the call count.
+        let last = *recorded
+            .borrow()
+            .last()
+            .expect("the listener ran at least once");
+        assert_eq!(last.origin, point(px(8.), px(4.)));
+        assert_eq!(last.size, size(px(16.), px(16.)));
+
+        window
+            .update(cx, |view, _, cx| {
+                view.hidden = true;
+                cx.notify();
+            })
+            .unwrap();
+        recorded.borrow_mut().clear();
+        cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert!(
+            recorded.borrow().is_empty(),
+            "a hidden element paints nothing and must report no bounds"
+        );
+    }
+
+    struct HoverProbeView {
+        hovered: Rc<Cell<bool>>,
+    }
+
+    impl Render for HoverProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let hovered = self.hovered.clone();
+            div().size_full().child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |_, hitbox, window, _| hovered.set(hitbox.is_hovered(window)),
+                )
+                .size_full(),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn pointer_leaving_the_window_hovers_nothing(cx: &mut TestAppContext) {
+        let hovered = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let hovered = hovered.clone();
+            move |_, _| HoverProbeView { hovered }
+        });
+        let any_window = AnyWindowHandle::from(window);
+        let inside = point(px(5.), px(5.));
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap()
+        };
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_mouse_move(inside, cx);
+        })
+        .unwrap();
+        draw(cx);
+        assert!(hovered.get(), "the pointer is over the element");
+
+        // The platform sends no final move: the last position inside stays put.
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseExitEvent {
+                    position: inside,
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        draw(cx);
+        assert!(!hovered.get(), "an exited pointer hovers nothing");
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.simulate_mouse_move(inside, cx);
+        })
+        .unwrap();
+        draw(cx);
+        assert!(hovered.get(), "moving back in hovers again");
     }
 
     struct TestTooltipView;
@@ -5200,5 +5500,504 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct PointerCaptureView {
+        removed: bool,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for PointerCaptureView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let events = self.events.clone();
+            if self.removed {
+                return div().size_full().child(
+                    div()
+                        .id("other")
+                        .w(px(200.))
+                        .h(px(40.))
+                        .on_mouse_move({
+                            let events = events.clone();
+                            move |_, _, _| events.borrow_mut().push("other-move")
+                        })
+                        .on_mouse_up(MouseButton::Left, {
+                            let events = events.clone();
+                            move |_, _, _| events.borrow_mut().push("other-up")
+                        }),
+                );
+            }
+            div().size_full().child(
+                div()
+                    .id("handle")
+                    .w(px(80.))
+                    .h(px(40.))
+                    .capture_pointer()
+                    .on_mouse_down(MouseButton::Left, {
+                        let events = events.clone();
+                        move |_, _, _| events.borrow_mut().push("down")
+                    })
+                    .on_mouse_move({
+                        let events = events.clone();
+                        move |_, _, _| events.borrow_mut().push("handle-move")
+                    })
+                    .on_mouse_up(MouseButton::Left, {
+                        let events = events.clone();
+                        move |_, _, _| events.borrow_mut().push("handle-up")
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn pointer_capture_keeps_move_and_up_outside_bounds(cx: &mut TestAppContext) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_view, cx) = cx.add_window_view({
+            let events = events.clone();
+            move |_, _| PointerCaptureView {
+                removed: false,
+                events,
+            }
+        });
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(200.), px(10.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(point(px(200.), px(10.)), MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["down", "handle-move", "handle-up"]
+        );
+    }
+
+    #[gpui::test]
+    fn pointer_capture_releases_when_element_is_not_painted(cx: &mut TestAppContext) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view({
+            let events = events.clone();
+            move |_, _| PointerCaptureView {
+                removed: false,
+                events,
+            }
+        });
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        view.update(cx, |view, cx| {
+            view.removed = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(point(px(10.), px(10.)), MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            events.borrow().as_slice(),
+            ["down", "other-move", "other-up"]
+        );
+    }
+
+    #[gpui::test]
+    fn nested_vertical_scroll_stops_propagation_until_boundary(cx: &mut TestAppContext) {
+        struct NestedVerticalScrollView {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for NestedVerticalScrollView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(600.))
+                            .child(
+                                div()
+                                    .id("inner")
+                                    .w(px(200.))
+                                    .h(px(100.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.inner)
+                                    .child(div().w(px(200.)).h(px(160.))),
+                            ),
+                    )
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (_view, cx) = cx.add_window_view({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            move |_, _| NestedVerticalScrollView { outer, inner }
+        });
+        cx.run_until_parked();
+
+        let send = |cx: &mut crate::VisualTestContext,
+                    dy: f32,
+                    touch_phase: crate::TouchPhase,
+                    momentum_phase: Option<crate::TouchPhase>| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(50.), px(50.)),
+                delta: crate::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                touch_phase,
+                momentum_phase,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+
+        // Gesture 1 (trackpad flick down inside inner): inner has scroll_max = 60.
+        // Hitting bottom + continuing finger motion + momentum MUST stay latched to inner.
+        send(cx, -40., crate::TouchPhase::Started, None);
+        assert_eq!(inner.offset().y, px(-40.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        send(cx, -40., crate::TouchPhase::Moved, None);
+        assert_eq!(inner.offset().y, px(-60.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        send(cx, -40., crate::TouchPhase::Moved, None);
+        assert_eq!(inner.offset().y, px(-60.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(
+            cx,
+            -50.,
+            crate::TouchPhase::Moved,
+            Some(crate::TouchPhase::Started),
+        );
+        send(
+            cx,
+            -50.,
+            crate::TouchPhase::Moved,
+            Some(crate::TouchPhase::Moved),
+        );
+        send(
+            cx,
+            0.,
+            crate::TouchPhase::Ended,
+            Some(crate::TouchPhase::Ended),
+        );
+        assert_eq!(inner.offset().y, px(-60.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        // Gesture 2 (new trackpad swipe while inner is already at bottom): latches outer.
+        send(cx, -40., crate::TouchPhase::Started, None);
+        assert_eq!(inner.offset().y, px(-60.));
+        assert_eq!(outer.offset().y, px(-40.));
+        send(cx, 0., crate::TouchPhase::Ended, None);
+
+        // Gesture 3 (new trackpad flick up): inner can scroll up -> latches inner;
+        // remaining swipe + upward momentum stop at inner top without moving outer.
+        send(cx, 60., crate::TouchPhase::Started, None);
+        assert_eq!(inner.offset().y, px(0.));
+        assert_eq!(outer.offset().y, px(-40.));
+
+        send(cx, 50., crate::TouchPhase::Moved, None);
+        send(cx, 0., crate::TouchPhase::Ended, None);
+        send(
+            cx,
+            80.,
+            crate::TouchPhase::Moved,
+            Some(crate::TouchPhase::Started),
+        );
+        send(
+            cx,
+            0.,
+            crate::TouchPhase::Ended,
+            Some(crate::TouchPhase::Ended),
+        );
+        assert_eq!(inner.offset().y, px(0.));
+        assert_eq!(outer.offset().y, px(-40.));
+
+        // Gesture 4 (new trackpad swipe up while inner is already at top): chains to outer.
+        send(cx, 40., crate::TouchPhase::Started, None);
+        assert_eq!(inner.offset().y, px(0.));
+        assert_eq!(outer.offset().y, px(0.));
+    }
+
+    #[gpui::test]
+    fn nested_vertical_scroll_outer_latch_not_hijacked_by_inner(cx: &mut TestAppContext) {
+        struct OuterOverInnerView {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for OuterOverInnerView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(600.))
+                            .child(div().w(px(200.)).h(px(100.)))
+                            .child(
+                                div()
+                                    .id("inner")
+                                    .w(px(200.))
+                                    .h(px(100.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.inner)
+                                    .child(div().w(px(200.)).h(px(220.))),
+                            ),
+                    )
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (_view, cx) = cx.add_window_view({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            move |_, _| OuterOverInnerView { outer, inner }
+        });
+        cx.run_until_parked();
+
+        // Start gesture at y=50 (above inner, over outer only): outer latches and scrolls down 80px,
+        // bringing inner (originally y=100..200) directly under the pointer (y=20..120).
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-80.))),
+            touch_phase: crate::TouchPhase::Started,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(outer.offset().y, px(-80.));
+        assert_eq!(inner.offset().y, px(0.));
+
+        // Continuing the same gesture + momentum while inner sits under the pointer
+        // MUST keep scrolling outer and MUST NOT be hijacked by inner.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            touch_phase: crate::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(0.))),
+            touch_phase: crate::TouchPhase::Ended,
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-30.))),
+            touch_phase: crate::TouchPhase::Moved,
+            momentum_phase: Some(crate::TouchPhase::Started),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(outer.offset().y, px(-150.));
+        assert_eq!(inner.offset().y, px(0.));
+    }
+
+    #[gpui::test]
+    fn discrete_wheel_latches_briefly_then_chains_after_pause_or_move(cx: &mut TestAppContext) {
+        struct NestedView {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for NestedView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(600.))
+                            .child(
+                                div()
+                                    .id("inner")
+                                    .w(px(200.))
+                                    .h(px(100.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.inner)
+                                    .child(div().w(px(200.)).h(px(160.))),
+                            ),
+                    )
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (_view, cx) = cx.add_window_view({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            move |_, _| NestedView { outer, inner }
+        });
+        cx.run_until_parked();
+
+        let wheel = |cx: &mut crate::VisualTestContext, x: f32, dy: f32| {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(x), px(50.)),
+                delta: crate::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                touch_phase: crate::TouchPhase::Moved,
+                momentum_phase: None,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+
+        // Rapid discrete wheel ticks hit inner bottom (-60); immediate extra tick stays latched to inner.
+        wheel(cx, 50., -40.);
+        wheel(cx, 50., -40.);
+        wheel(cx, 50., -40.);
+        assert_eq!(inner.offset().y, px(-60.));
+        assert_eq!(outer.offset().y, px(0.));
+
+        // After pausing past the discrete latch timeout, next wheel tick chains to outer.
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        wheel(cx, 50., -40.);
+        assert_eq!(inner.offset().y, px(-60.));
+        assert_eq!(outer.offset().y, px(-40.));
+
+        // Moving the mouse past slop releases the discrete latch immediately so scrolling up hits inner.
+        cx.simulate_mouse_move(point(px(80.), px(50.)), None, Modifiers::none());
+        wheel(cx, 80., 60.);
+        assert_eq!(inner.offset().y, px(0.));
+        assert_eq!(outer.offset().y, px(-40.));
+    }
+
+    #[gpui::test]
+    fn horizontal_axis_restricted_scroll_chains_vertical_wheel_to_parent(cx: &mut TestAppContext) {
+        struct HorizontalInVerticalView {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for HorizontalInVerticalView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(600.))
+                            .child(
+                                div()
+                                    .id("inner-x")
+                                    .flex()
+                                    .min_w_0()
+                                    .w(px(200.))
+                                    .h(px(100.))
+                                    .overflow_x_scroll()
+                                    .restrict_scroll_to_axis()
+                                    .track_scroll(&self.inner)
+                                    .child(div().flex_none().w(px(500.)).h(px(100.))),
+                            ),
+                    )
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (_view, cx) = cx.add_window_view({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            move |_, _| HorizontalInVerticalView { outer, inner }
+        });
+        cx.run_until_parked();
+
+        // Vertical wheel over an axis-restricted horizontal scroller passes through to outer.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(inner.offset().x, px(0.));
+        assert_eq!(outer.offset().y, px(-40.));
+
+        // Horizontal wheel is consumed by inner and does not move outer.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: crate::ScrollDelta::Pixels(point(px(-40.), px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(inner.offset().x, px(-40.));
+        assert_eq!(outer.offset().y, px(-40.));
+    }
+
+    #[gpui::test]
+    fn same_element_scroll_wheel_listener_runs_before_default_scroll_stops_propagation(
+        cx: &mut TestAppContext,
+    ) {
+        struct ListenerOrderView {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+            saw_wheel: Rc<Cell<bool>>,
+        }
+
+        impl Render for ListenerOrderView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let saw_wheel = self.saw_wheel.clone();
+                div()
+                    .id("outer")
+                    .w(px(200.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(600.))
+                            .child(
+                                div()
+                                    .id("inner")
+                                    .w(px(200.))
+                                    .h(px(100.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.inner)
+                                    .on_scroll_wheel(move |_, _, _| {
+                                        saw_wheel.set(true);
+                                    })
+                                    .child(div().w(px(200.)).h(px(200.))),
+                            ),
+                    )
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let saw_wheel = Rc::new(Cell::new(false));
+        let (_view, cx) = cx.add_window_view({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            let saw_wheel = saw_wheel.clone();
+            move |_, _| ListenerOrderView {
+                outer,
+                inner,
+                saw_wheel,
+            }
+        });
+        cx.run_until_parked();
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-30.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        assert!(saw_wheel.get(), "element's own on_scroll_wheel must still fire");
+        assert_eq!(inner.offset().y, px(-30.));
+        assert_eq!(outer.offset().y, px(0.));
     }
 }

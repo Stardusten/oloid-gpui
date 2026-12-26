@@ -69,7 +69,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -596,6 +596,8 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: Option<WindowFrameSource>,
+    display_link_generation: Arc<AtomicU64>,
+    backpressure_skipped: Arc<AtomicBool>,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -758,6 +760,9 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.stop_display_link();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         unsafe {
             if !self
                 .native_window
@@ -772,13 +777,37 @@ impl MacWindowState {
             return;
         };
         let data = self.native_view.as_ptr() as *mut c_void;
-        self.frame_source
-            .get_or_insert_with(|| WindowFrameSource::new(data, step))
-            .start(display_id)
-            .log_err();
+        let frame_source = self
+            .frame_source
+            .get_or_insert_with(|| WindowFrameSource::new(data, step));
+        if frame_source.start(display_id).log_err().is_none() {
+            return;
+        }
+
+        let frame_requests = frame_source.frame_requests_handle();
+        let display_link_generation = self.display_link_generation.clone();
+        let generation = display_link_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        // A callback already racing with stop must not consume the next
+        // subscription's retry flag after passing its first generation check.
+        self.backpressure_skipped = Arc::new(AtomicBool::new(false));
+        let backpressure_skipped = self.backpressure_skipped.clone();
+        self.renderer.set_present_wake(Some(Arc::new(move || {
+            if display_link_generation.load(Ordering::SeqCst) == generation
+                && backpressure_skipped.swap(false, Ordering::SeqCst)
+                && display_link_generation.load(Ordering::SeqCst) == generation
+            {
+                frame_requests.merge_data(1);
+                crate::display_link::invoke_frame_wake_hook();
+            }
+        })));
     }
 
     fn stop_display_link(&mut self) {
+        self.display_link_generation.fetch_add(1, Ordering::SeqCst);
+        self.renderer.set_present_wake(None);
+        self.backpressure_skipped.store(false, Ordering::SeqCst);
         if let Some(frame_source) = self.frame_source.as_mut() {
             frame_source.stop();
         }
@@ -1022,6 +1051,8 @@ impl MacWindow {
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
                 frame_source: None,
+                display_link_generation: Arc::new(AtomicU64::new(0)),
+                backpressure_skipped: Arc::new(AtomicBool::new(false)),
                 renderer: renderer::new_renderer(
                     renderer_context,
                     native_window as *mut _,
@@ -1300,10 +1331,11 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        this.stop_display_link();
+        this.frame_source.take();
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
-        this.frame_source.take();
         unsafe {
             this.native_window.setDelegate_(nil);
         }
@@ -1906,6 +1938,10 @@ impl PlatformWindow for MacWindow {
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);
+    }
+
+    fn has_pending_present(&self) -> bool {
+        self.0.lock().renderer.in_flight_presents() > 0
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -2909,6 +2945,8 @@ extern "C" fn close_window(this: &Object, _: Sel) {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
+            lock.stop_display_link();
+            lock.frame_source.take();
             (
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
@@ -2997,10 +3035,30 @@ extern "C" fn step(view: *mut c_void) {
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
 
+    if lock.renderer.is_present_saturated() {
+        // Arm the retry before rechecking: a present may have retired just
+        // before the flag was set, in which case there is no need to sleep.
+        lock.backpressure_skipped.store(true, Ordering::SeqCst);
+        if lock.renderer.is_present_saturated() {
+            return;
+        }
+    }
+    lock.backpressure_skipped.store(false, Ordering::SeqCst);
+
     if let Some(mut callback) = lock.request_frame_callback.take() {
         drop(lock);
+        let t0 = std::time::Instant::now();
         callback(Default::default());
-        window_state.lock().request_frame_callback = Some(callback);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut relock = window_state.lock();
+        if ms >= crate::platform::perf_jank_threshold_ms() {
+            log::warn!(
+                "perf_jank bucket=gpui_step ms={:.1} in_flight={}",
+                ms,
+                relock.renderer.in_flight_presents(),
+            );
+        }
+        relock.request_frame_callback = Some(callback);
     }
 }
 

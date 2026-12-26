@@ -38,7 +38,10 @@ use smallvec::SmallVec;
 pub use test_app::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 pub use visual_test_context::*;
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -70,7 +73,10 @@ mod headless_app_context;
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
 mod test_context;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    any(test, feature = "test-support")
+))]
 mod visual_test_context;
 
 /// The duration for which futures returned from [Context::on_app_quit] can run before the application fully quits.
@@ -643,6 +649,8 @@ pub(crate) enum GpuiMode {
     Test {
         skip_drawing: bool,
     },
+    #[cfg(feature = "bench")]
+    Bench,
     Production,
 }
 
@@ -659,6 +667,24 @@ impl GpuiMode {
         match self {
             #[cfg(any(test, feature = "test-support"))]
             GpuiMode::Test { skip_drawing } => *skip_drawing,
+            #[cfg(feature = "bench")]
+            GpuiMode::Bench => false,
+            GpuiMode::Production => false,
+        }
+    }
+
+    /// Only test/benchmark contexts synchronously draw dirty windows inside
+    /// `App::flush_effects`. Live production windows coalesce invalidations
+    /// onto the platform vsync frame callback even when compiled with
+    /// `feature = "test-support"` or `feature = "bench"`.
+    #[cfg(any(test, feature = "test-support", feature = "bench"))]
+    #[inline]
+    pub(crate) fn draws_in_flush_effects(&self) -> bool {
+        match self {
+            #[cfg(any(test, feature = "test-support"))]
+            GpuiMode::Test { .. } => true,
+            #[cfg(feature = "bench")]
+            GpuiMode::Bench => true,
             GpuiMode::Production => false,
         }
     }
@@ -1107,16 +1133,13 @@ impl App {
         &mut self,
         callback: impl FnOnce(&mut App) -> R,
     ) -> (R, FxHashSet<EntityId>) {
-        let accessed_entities_start = self.entities.accessed_entities.get_mut().clone();
+        let outer_accessed = std::mem::take(self.entities.accessed_entities.get_mut());
         let result = callback(self);
-        let entities_accessed_in_callback = self
-            .entities
-            .accessed_entities
-            .get_mut()
-            .difference(&accessed_entities_start)
-            .copied()
-            .collect::<FxHashSet<EntityId>>();
-        (result, entities_accessed_in_callback)
+        let accessed_in_callback = std::mem::take(self.entities.accessed_entities.get_mut());
+        let merged = self.entities.accessed_entities.get_mut();
+        *merged = outer_accessed;
+        merged.extend(accessed_in_callback.iter().copied());
+        (result, accessed_in_callback)
     }
 
     pub(crate) fn record_entities_accessed(
@@ -1703,17 +1726,19 @@ impl App {
                 }
             } else {
                 #[cfg(any(test, feature = "test-support", feature = "bench"))]
-                for window in self
-                    .windows
-                    .values()
-                    .filter_map(|window| {
-                        let window = window.as_deref()?;
-                        window.invalidator.is_dirty().then_some(window.handle)
-                    })
-                    .collect::<Vec<_>>()
-                {
-                    self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                        .unwrap();
+                if self.mode.draws_in_flush_effects() {
+                    for window in self
+                        .windows
+                        .values()
+                        .filter_map(|window| {
+                            let window = window.as_deref()?;
+                            window.invalidator.is_dirty().then_some(window.handle)
+                        })
+                        .collect::<Vec<_>>()
+                    {
+                        self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                            .unwrap();
+                    }
                 }
 
                 if self.pending_effects.is_empty() {

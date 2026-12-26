@@ -5,11 +5,14 @@
 //! not-in-a-bundle abort) until the application posts a notification or
 //! registers a response callback.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, MainThreadBound};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
@@ -18,13 +21,14 @@ use gpui::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-    UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
-    UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+    UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
+    UNNotificationCategoryOptions, UNNotificationDefaultActionIdentifier,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+    UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
 
@@ -111,7 +115,14 @@ struct NotificationCenter {
     categories: RefCell<
         HashMap<Vec<SystemNotificationAction>, (SharedString, Retained<UNNotificationCategory>)>,
     >,
-    authorization_requested: Cell<bool>,
+    authorization: Rc<RefCell<Authorization>>,
+}
+
+enum Authorization {
+    NotRequested,
+    Pending(Vec<(SharedString, Retained<UNNotificationRequest>)>),
+    Granted,
+    Denied,
 }
 
 impl NotificationCenter {
@@ -134,39 +145,85 @@ impl NotificationCenter {
             center,
             _delegate: delegate,
             categories: RefCell::new(HashMap::new()),
-            authorization_requested: Cell::new(false),
+            authorization: Rc::new(RefCell::new(Authorization::NotRequested)),
         })
     }
 
-    fn request_authorization(&self) {
-        if self.authorization_requested.replace(true) {
-            return;
-        }
-        let completion = RcBlock::new(|granted: Bool, error: *mut NSError| {
-            // SAFETY: when non-null, `error` is a valid `NSError` for the
-            // duration of the callback.
-            if let Some(error) = unsafe { error.as_ref() } {
-                log::warn!(
-                    "system notification authorization failed: {}",
-                    error.localizedDescription()
+    fn check_authorization(&self, main_thread: MainThreadMarker, first_request: bool) {
+        let delivery = Arc::new(MainThreadBound::new(
+            (self.center.clone(), self.authorization.clone()),
+            main_thread,
+        ));
+        let finish = move |granted: bool| {
+            // Apple's callback can run off the main thread. Keep the retained
+            // center and queued requests on the same thread as show/dismiss.
+            let delivery = delivery.clone();
+            DispatchQueue::main().exec_async(move || {
+                let Some(main_thread) = MainThreadMarker::new() else {
+                    return;
+                };
+                let (center, authorization) = delivery.get(main_thread);
+                let previous = authorization.replace(if granted {
+                    Authorization::Granted
+                } else {
+                    Authorization::Denied
+                });
+                if granted && let Authorization::Pending(requests) = previous {
+                    for (_, request) in requests {
+                        Self::deliver(center, &request);
+                    }
+                }
+            });
+        };
+
+        if first_request {
+            let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+                // SAFETY: when non-null, `error` is valid for the callback.
+                if let Some(error) = unsafe { error.as_ref() } {
+                    log::warn!(
+                        "system notification authorization failed: {}",
+                        error.localizedDescription()
+                    );
+                } else if !granted.as_bool() {
+                    log::info!("system notification authorization denied");
+                }
+                finish(granted.as_bool() && error.is_null());
+            });
+            self.center
+                .requestAuthorizationWithOptions_completionHandler(
+                    UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                    &completion,
                 );
-            } else if !granted.as_bool() {
-                log::info!("system notification authorization denied");
-            }
-        });
-        self.center
-            .requestAuthorizationWithOptions_completionHandler(
-                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-                &completion,
-            );
+        } else {
+            // A denial can be reversed in System Settings without restarting.
+            let completion = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+                // SAFETY: the center provides valid settings for the callback.
+                let status = unsafe { settings.as_ref() }.authorizationStatus();
+                finish(matches!(
+                    status,
+                    UNAuthorizationStatus::Authorized
+                        | UNAuthorizationStatus::Provisional
+                        | UNAuthorizationStatus::Ephemeral
+                ));
+            });
+            self.center
+                .getNotificationSettingsWithCompletionHandler(&completion);
+        }
     }
 
     fn show(&self, notification: SystemNotification) {
-        self.request_authorization();
+        let Some(main_thread) = MainThreadMarker::new() else {
+            log::warn!("system notifications must be posted from the main thread");
+            return;
+        };
+        let mut authorization = self.authorization.borrow_mut();
 
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&notification.title));
         content.setBody(&NSString::from_str(&notification.body));
+        if notification.sound {
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
+        }
         if !notification.actions.is_empty() {
             let category_identifier = self.register_category(&notification.actions);
             content.setCategoryIdentifier(&NSString::from_str(&category_identifier));
@@ -180,6 +237,22 @@ impl NotificationCenter {
             &content,
             None,
         );
+        match &mut *authorization {
+            Authorization::NotRequested | Authorization::Denied => {
+                let first_request = matches!(*authorization, Authorization::NotRequested);
+                *authorization = Authorization::Pending(vec![(notification.tag, request)]);
+                drop(authorization);
+                self.check_authorization(main_thread, first_request);
+            }
+            Authorization::Pending(requests) => {
+                requests.retain(|(tag, _)| *tag != notification.tag);
+                requests.push((notification.tag, request));
+            }
+            Authorization::Granted => Self::deliver(&self.center, &request),
+        }
+    }
+
+    fn deliver(center: &UNUserNotificationCenter, request: &UNNotificationRequest) {
         let completion = RcBlock::new(|error: *mut NSError| {
             // SAFETY: when non-null, `error` is a valid `NSError` for the
             // duration of the callback.
@@ -190,8 +263,7 @@ impl NotificationCenter {
                 );
             }
         });
-        self.center
-            .addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+        center.addNotificationRequest_withCompletionHandler(request, Some(&completion));
     }
 
     fn register_category(&self, actions: &[SystemNotificationAction]) -> SharedString {
@@ -231,6 +303,9 @@ impl NotificationCenter {
     }
 
     fn dismiss(&self, tag: &str) {
+        if let Authorization::Pending(requests) = &mut *self.authorization.borrow_mut() {
+            requests.retain(|(queued_tag, _)| queued_tag.as_ref() != tag);
+        }
         let identifiers = NSArray::from_retained_slice(&[NSString::from_str(tag)]);
         self.center
             .removePendingNotificationRequestsWithIdentifiers(&identifiers);
@@ -290,12 +365,15 @@ define_class!(
         fn will_present_notification(
             &self,
             _center: &UNUserNotificationCenter,
-            _notification: &UNNotification,
+            notification: &UNNotification,
             completion_handler: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            completion_handler
-                .call((UNNotificationPresentationOptions::Banner
-                    | UNNotificationPresentationOptions::List,));
+            let mut options = UNNotificationPresentationOptions::Banner
+                | UNNotificationPresentationOptions::List;
+            if notification.request().content().sound().is_some() {
+                options |= UNNotificationPresentationOptions::Sound;
+            }
+            completion_handler.call((options,));
         }
     }
 );
